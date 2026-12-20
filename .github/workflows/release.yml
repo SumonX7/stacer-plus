@@ -2,9 +2,15 @@ name: 'Publish Stacer Plus'
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to upload packages to (e.g. v1.2.2)'
+        required: true
+        default: 'v1.2.2'
+        type: string
 
 jobs:
-  build-and-release:
+  build-linux-packages:
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -32,21 +38,97 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libdbus-1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2 \
+            desktop-file-utils \
+            xdg-utils
 
-      - name: Install Trunk
-        run: cargo install --locked trunk
+      - name: Install Trunk v0.22.2
+        run: |
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin trunk
+          trunk --version
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Tauri Application & Release
-        uses: tauri-apps/tauri-action@v0
+      - name: Rebuild RAM-clean helper for baseline glibc compatibility
+        run: |
+          gcc -O2 -Wall -Wextra -o src-tauri/scripts/stacer-plus-clean-ram src-tauri/scripts/stacer-plus-clean-ram.c
+          strip src-tauri/scripts/stacer-plus-clean-ram
+
+      - name: Build .deb and .AppImage packages
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: 'Stacer Plus v__VERSION__'
-          releaseBody: 'See CHANGELOG.md for release notes and assets below to download Stacer Plus for Linux (.rpm, .deb).'
-          releaseDraft: false
-          prerelease: false
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          npx tauri build --bundles deb,appimage
+
+      - name: Assemble portable tarball and checksums
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          OUT="release-out"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          DEB_SRC="$(ls target/release/bundle/deb/*.deb | head -n 1)"
+          APPIMG_SRC="$(ls target/release/bundle/appimage/*.AppImage | head -n 1)"
+          DEB_NAME="$(basename "$DEB_SRC" | tr ' ' '.')"
+          APPIMG_NAME="$(basename "$APPIMG_SRC" | tr ' ' '.')"
+          cp "$DEB_SRC" "$OUT/$DEB_NAME"
+          cp "$APPIMG_SRC" "$OUT/$APPIMG_NAME"
+          chmod +x "$OUT/$APPIMG_NAME"
+
+          PORT_DIR="stacer-plus-${VER}-linux-x86_64"
+          rm -rf "$PORT_DIR"
+          mkdir -p "$PORT_DIR/icons" "$PORT_DIR/polkit"
+          cp target/release/stacer-plus "$PORT_DIR/stacer-plus"
+          cp src-tauri/scripts/stacer-plus-clean-ram "$PORT_DIR/stacer-plus-clean-ram"
+          cp src-tauri/scripts/com.spark.stacerplus.policy "$PORT_DIR/polkit/"
+          cp src-tauri/scripts/90-stacer-plus.rules "$PORT_DIR/polkit/"
+          cp src-tauri/icons/32x32.png "$PORT_DIR/icons/32x32.png"
+          cp src-tauri/icons/128x128.png "$PORT_DIR/icons/128x128.png"
+          cp src-tauri/icons/128x128@2x.png "$PORT_DIR/icons/256x256.png"
+          cp src-tauri/icons/icon.png "$PORT_DIR/icons/512x512.png"
+          cp README.md CHANGELOG.md LICENSE "$PORT_DIR/"
+          cat > "$PORT_DIR/stacer-plus.desktop" << 'EOF'
+          [Desktop Entry]
+          Categories=Utility;System;
+          Comment=Optimize, clean and manage software on Linux
+          Exec=stacer-plus
+          Icon=stacer-plus
+          Name=Stacer Plus
+          Terminal=false
+          Type=Application
+          EOF
+          tar -czf "$OUT/stacer-plus-${VER}-linux-x86_64.tar.gz" "$PORT_DIR"
+          rm -rf "$PORT_DIR"
+
+          # Upload new packages first, then compute SHA256SUMS across all release assets.
+          gh release upload "$TAG" \
+            "$OUT/$DEB_NAME" \
+            "$OUT/$APPIMG_NAME" \
+            "$OUT/stacer-plus-${VER}-linux-x86_64.tar.gz" \
+            --clobber
+
+          SUM_DIR="sum-check"
+          rm -rf "$SUM_DIR"
+          mkdir -p "$SUM_DIR"
+          gh release download "$TAG" --dir "$SUM_DIR" --clobber
+          rm -f "$SUM_DIR/SHA256SUMS.txt"
+          (cd "$SUM_DIR" && sha256sum * | sort -k2 > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release upload "$TAG" "$SUM_DIR/SHA256SUMS.txt" --clobber
