@@ -1,132 +1,82 @@
-# ⚡ Stacer Plus
+# Stacer Plus
 
-> A modern, ultra-fast, and memory-safe Linux System Optimizer and Telemetry Monitor.  
-> Built with **Rust**, **Tauri v2**, **React 19**, **TypeScript**, and **Tailwind CSS**.
+Modern Linux system optimizer, cleaner and app manager for openSUSE Tumbleweed with GNOME 51+, built in Rust with Tauri 2 and a Leptos (WebAssembly) interface.
 
----
+Stacer Plus combines the Stacer Plus optimizer tools with the App Manager features in one window: a live dashboard, system cleaner, startup app, service and process management, live resource monitoring, and installed software management from RPM (zypper), Flatpak and Snap. Nothing is removed or changed until you confirm.
 
-## ⚡ Quick Install (Universal 1-Line Command)
+## What it does
 
-Install or update **Stacer Plus** instantly on any Linux distribution (openSUSE, Fedora, Ubuntu, Debian, Arch, etc.):
+- **Dashboard** — openSUSE release, kernel, GNOME version, CPU, memory, swap, root disk usage, largest installed packages and the status of each package source.
+- **System Cleaner** — scans browser caches, package caches, trash, thumbnails and logs, and removes only the categories you tick after a confirmation step. Also offers Clean RAM.
+- **Startup Apps** — lists XDG autostart entries, lets you enable, disable, add or remove them.
+- **Services** — lists systemd units with their state, and starts, stops, restarts, enables or disables them.
+- **Processes** — lists running processes with CPU, memory, status and uptime; search, sort, and end or force-kill a process after confirming.
+- **Resources** — live CPU (overall and per core), memory, swap, disk and network usage, refreshed every two seconds.
+- **Installed** — apps and system packages from RPM, Flatpak and Snap. Search, filter by source, sort, inspect details, export to CSV, and uninstall apps. Protected system packages are flagged and cannot be removed.
+- **Updates** — pending updates grouped by source, with security updates marked. Refresh, select, and install updates.
+- **Activity** — history of every operation with its exit status, duration and full command output.
+- **Shortcuts / About** — keyboard shortcuts and version information.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/SumonX7/stacer-plus/main/install.sh | bash
-```
+## Safety model
 
-Or using `wget`:
-```bash
-wget -qO- https://raw.githubusercontent.com/SumonX7/stacer-plus/main/install.sh | bash
-```
+- Every install, update or removal first shows the exact command Stacer Plus will run.
+- Cleaning asks for confirmation and shows how many files and how much space will be removed.
+- Only one operation runs at a time; the window cannot close while one is running.
+- System-critical packages (kernel, systemd, glibc, zypper, GNOME shell, …) are protected from removal.
+- Commands are executed directly with argument lists, never through a shell string, and package names are validated before use.
+- Privileged steps go through the system's own openSUSE authorisation prompt (polkit / zypper), not a stored password.
 
-### 📦 Manual RPM Install (openSUSE / Fedora)
-```bash
-# openSUSE
-sudo zypper install --allow-unsigned-rpm Stacer-Plus-1.2.1-1.x86_64.rpm
+## Project layout
 
-# Fedora / RHEL
-sudo dnf install -y Stacer-Plus-1.2.1-1.x86_64.rpm
-```
+| Path | Contents |
+| --- | --- |
+| `src-tauri/` | Tauri 2 backend: commands, package-source adapters (zypper, flatpak, snap), operations, protection rules, system info, activity log, and `stacer/` optimizer modules (metrics, cleaner, processes, services, startup apps) |
+| `shared/` | Types and IPC contracts shared between backend and UI |
+| `ui/` | Leptos UI compiled to WebAssembly; `ui/styles/app.css` is the stylesheet, `ui/index.template.html` is the Trunk page template |
+| `web/` | Built web assets embedded into the Tauri binary and served by the preview |
 
----
+## Build and run
 
-## 🌟 Acknowledgement & Credits
+Requirements on openSUSE Tumbleweed:
 
-**Stacer Plus** is heavily inspired by and built upon the visual design and spirit of the classic open-source Linux optimizer [**Stacer**](https://github.com/oguzhaninan/Stacer), originally created by **[Oğuzhan İnan](https://github.com/oguzhaninan)**. We pay homage and deep respect to the original Stacer project and its contributors.
-
----
-
-## 🚀 Why Stacer Plus?
-
-The original Stacer was built with C++ and Qt5. While beloved by the Linux community, it suffered from several architectural limitations:
-- **Zero Memory Leaks:** Stacer Plus replaces manual pointer management and raw buffer copies with Rust's RAII and borrow checker.
-- **Asynchronous & Non-blocking:** Services listing is gathered in a single batch query rather than spawning 600+ sequential blocking child processes that froze the GUI.
-- **Safe Drop Caches:** The RAM cleaner measures exact before-and-after cache deltas and informs the user of the exact MB/GB freed.
-- **Symlink Traversal Guard:** The system cleaner prevents directory traversal attacks and verifies safe canonical paths before deletion.
-- **Modern Tauri v2 Architecture:** Minimal memory footprint (~35MB RAM vs 150MB+ for Electron apps) and native system integration.
-- **Single-Press Passwordless RAM Clean:** Instant RAM cache dropping without repetitive root password prompts via dedicated helper and Polkit integration.
-- **Light & Dark Theme Switcher:** Instant theme toggle directly on the Dashboard with persistent storage.
-- **GNOME 50 & WhiteSur Native Iconography:** Crisp, full-bleed squircle vector SVG and high-resolution icons (up to 512x512) calibrated for modern Linux desktops.
-
----
-
-## ✨ Features
-
-1. **Dashboard**
-   - Signature Stacer arc gauges for CPU usage, Memory consumption, and Disk fill.
-   - **Theme Switcher:** Toggle between sleek Dark Mode and modern Light Mode right from the Dashboard header.
-   - **Passwordless Clean RAM:** Single-press RAM cleaning with instant cache dropping and freed memory metrics.
-   - POSIX system telemetry: Hostname, Linux distribution, Kernel release, CPU Model, Physical Cores + Logical Threads count, and clock speeds.
-   - Real-time Network bandwidth monitoring showing current Download & Upload speeds in `KB/s`, `MB/s`, and `Mbps`, alongside total lifetime transfer stats.
-
-2. **System Cleaner**
-   - Safely cleans Package Caches (APT, Pacman, DNF), Application Caches, Crash Reports, System Logs, Developer Caches (Cargo, npm, yarn, pip), and Trash bin.
-   - Non-destructive trash emptying (preserves folder structures).
-   - Journald vacuum integration (`journalctl --vacuum-time=3d`).
-
-3. **Startup Applications**
-   - Reads and manages FreeDesktop XDG autostart entries (`~/.config/autostart` and `/etc/xdg/autostart`).
-   - Add custom startup apps or disable existing ones with a single toggle.
-
-4. **Systemd Services**
-   - High-speed batch listing of all systemd system units.
-   - Search by unit name or description.
-   - Start, stop, enable, or disable services safely via `systemctl`.
-
-5. **Process Manager**
-   - Real-time POSIX process tree with live CPU and Resident Memory (RSS) tracking.
-   - Sort by PID, CPU%, Memory%, or process name.
-   - Filter processes instantly.
-   - Terminate (`SIGTERM`) or Force Kill (`SIGKILL`) with root safety warnings.
-
-6. **Resources**
-   - 60-second real-time historical polyline graphs for CPU usage, Memory usage, and Network Download/Upload rates.
-
----
-
-## 🛠️ Development & Build
-
-### Prerequisites
-
-- **Linux** (Debian/Ubuntu, Fedora, Arch, openSUSE, etc.)
-- **Node.js** (v18+) and **npm**
-- **Rust** and **Cargo** (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
-- **System packages** for Tauri v2 on Linux:
-  ```bash
-  # Debian / Ubuntu / Pop!_OS
-  sudo apt update
-  sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
-
-  # Fedora / RHEL
-  sudo dnf install -y webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel
-
-  # Arch Linux
-  sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl libayatana-appindicator librsvg
-  ```
-
-### Run Locally (Dev Mode)
-
-```bash
-# Clone the repository
-git clone https://github.com/SumonX7/stacer-plus.git
-cd stacer-plus
-
-# Install frontend dependencies
+```sh
+sudo zypper install rust cargo nodejs npm trunk webkit2gtk3-devel gtk3-devel librsvg-devel patchelf rpm-build
 npm install
+```
 
-# Run the app in development mode with hot-reloading
+Development (hot-reloading UI in the browser on port 3000):
+
+```sh
+npm run dev
+```
+
+Full desktop app:
+
+```sh
 npm run tauri dev
 ```
 
-### Build Production Binary & Packages (.deb, .AppImage)
+Release build and installers:
 
-```bash
-npm run tauri build
+```sh
+npm run build          # builds web/ with trunk
+npm run bundle:rpm     # produces an .rpm
+npm run bundle:deb     # produces a .deb
 ```
-Built binaries will be placed in:
-`src-tauri/target/release/bundle/deb/` and `src-tauri/target/release/bundle/appimage/`.
 
----
+Packages are written to `target/release/bundle/`.
 
-## 📜 License
+## Tests
 
-MIT License. See [LICENSE](LICENSE) for details.
+```sh
+cargo test -p stacer-plus-shared
+cargo test -p stacer-plus          # backend unit tests (parsers, protection, operations, cleaner, metrics)
+cargo test -p stacer-plus-ui       # UI formatting and monogram tests
+```
+
+## Notes
+
+- Stacer Plus talks to the system through `zypper`, `flatpak` and `snap`, and through `rpm`, `systemctl`, `ps` and `/proc` for the optimizer pages; a source whose tool is not installed is shown as unavailable instead of failing the whole list.
+- Flatpak operations are scoped to the user or system installation the app came from.
+- Cleaning, service changes and process signals may prompt for administrator permission through polkit on system-wide changes.
+- The UI can also be previewed in a plain browser, but package listing and actions require the Tauri backend.

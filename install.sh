@@ -8,9 +8,9 @@ set -e
 
 APP_NAME="Stacer Plus"
 REPO="SumonX7/stacer-plus"
-LATEST_TAG="v1.2.1"
-VERSION="1.2.1"
-RPM_NAME="Stacer-Plus-${VERSION}-1.x86_64.rpm"
+LATEST_TAG="v1.2.2"
+VERSION="1.2.2"
+RPM_NAME="Stacer.Plus-${VERSION}-1.x86_64.rpm"
 
 # Colors for terminal output
 BOLD="\033[1m"
@@ -63,12 +63,14 @@ LOCAL_RPM=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
 
 CANDIDATES=(
+    "$SCRIPT_DIR/Stacer.Plus-${VERSION}-1.x86_64.rpm"
+    "$SCRIPT_DIR/Stacer Plus-${VERSION}-1.x86_64.rpm"
     "$SCRIPT_DIR/Stacer-Plus-${VERSION}-1.x86_64.rpm"
-    "$SCRIPT_DIR/../Stacer-Plus-${VERSION}-1.x86_64.rpm"
-    "$SCRIPT_DIR/src-tauri/target/release/bundle/rpm/Stacer Plus-${VERSION}-1.x86_64.rpm"
+    "$SCRIPT_DIR/../Stacer Plus-${VERSION}-1.x86_64.rpm"
+    "$SCRIPT_DIR/target/release/bundle/rpm/Stacer Plus-${VERSION}-1.x86_64.rpm"
+    "$PWD/Stacer.Plus-${VERSION}-1.x86_64.rpm"
+    "$PWD/Stacer Plus-${VERSION}-1.x86_64.rpm"
     "$PWD/Stacer-Plus-${VERSION}-1.x86_64.rpm"
-    "$PWD/../Stacer-Plus-${VERSION}-1.x86_64.rpm"
-    "/home/$USER/Desktop/SEO Automation/Stacer/Stacer-Plus-${VERSION}-1.x86_64.rpm"
 )
 
 for c in "${CANDIDATES[@]}"; do

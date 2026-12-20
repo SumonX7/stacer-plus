@@ -1,11 +1,6 @@
 name: 'Publish Stacer Plus'
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 jobs:
@@ -24,18 +19,23 @@ jobs:
           node-version: 20
           cache: 'npm'
 
-      - name: Install Rust stable
+      - name: Install Rust stable with wasm32 target
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: '. -> target'
 
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm
+
+      - name: Install Trunk
+        run: cargo install --locked trunk
 
       - name: Install frontend dependencies
         run: npm ci
@@ -47,6 +47,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'Stacer Plus v__VERSION__'
-          releaseBody: 'See the assets below to download Stacer Plus for Linux (.deb, .AppImage).'
+          releaseBody: 'See CHANGELOG.md for release notes and assets below to download Stacer Plus for Linux (.rpm, .deb).'
           releaseDraft: false
           prerelease: false

@@ -1,0 +1,8 @@
+[package]
+name = "stacer-plus-shared"
+version = "1.2.2"
+edition = "2021"
+description = "Typed IPC contract shared by Stacer Plus's Rust backend and Rust/WebAssembly UI"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

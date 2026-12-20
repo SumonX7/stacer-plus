@@ -1,101 +1,201 @@
-pub mod cleaner;
-pub mod models;
-pub mod processes;
-pub mod services;
-pub mod startup_apps;
-pub mod system_info;
+mod activity;
+mod commands;
+mod operations;
+mod packages;
+mod protection;
+mod stacer;
+mod system;
+mod util;
 
-use cleaner::SystemCleaner;
-use models::{CleanCategoryScan, CleanResult, ProcessItem, ServiceItem, StartupAppItem, SystemMetrics};
-use processes::ProcessManager;
-use services::ServiceManager;
-use startup_apps::StartupAppManager;
-use system_info::{SystemState, SystemTracker};
-use std::sync::Mutex;
+use tauri::menu::{MenuBuilder, MenuEvent, MenuItemBuilder, SubmenuBuilder};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
-#[tauri::command]
-fn get_system_metrics(state: tauri::State<SystemState>) -> Result<SystemMetrics, String> {
-    let mut tracker = state.lock().map_err(|e| e.to_string())?;
-    Ok(tracker.collect_metrics())
+use crate::operations::OperationState;
+
+fn notify_ui(app: &AppHandle, channel: &str, payload: &str) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let channel = serde_json::to_string(channel).unwrap_or_else(|_| "\"\"".to_string());
+    let payload = serde_json::to_string(payload).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        "window.__stacerPlusBridge && window.__stacerPlusBridge({channel}, {payload});"
+    );
+    let _ = window.eval(script);
 }
 
-#[tauri::command]
-fn scan_cleaner() -> Result<Vec<CleanCategoryScan>, String> {
-    Ok(SystemCleaner::scan_categories())
+fn build_menu(app: &AppHandle) -> tauri::Result<()> {
+    let about = MenuItemBuilder::with_id("about", "About Stacer Plus")
+        .accelerator("F1")
+        .build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "Quit Stacer Plus")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
+    let overview = MenuItemBuilder::with_id("nav-dashboard", "Dashboard")
+        .accelerator("Alt+1")
+        .build(app)?;
+    let cleaner = MenuItemBuilder::with_id("nav-cleaner", "System Cleaner")
+        .accelerator("Alt+2")
+        .build(app)?;
+    let startup = MenuItemBuilder::with_id("nav-startup", "Startup Apps")
+        .accelerator("Alt+3")
+        .build(app)?;
+    let services = MenuItemBuilder::with_id("nav-services", "Services")
+        .accelerator("Alt+4")
+        .build(app)?;
+    let processes = MenuItemBuilder::with_id("nav-processes", "Processes")
+        .accelerator("Alt+5")
+        .build(app)?;
+    let resources = MenuItemBuilder::with_id("nav-resources", "Resources")
+        .accelerator("Alt+6")
+        .build(app)?;
+    let installed = MenuItemBuilder::with_id("nav-installed", "Installed software")
+        .accelerator("Alt+7")
+        .build(app)?;
+    let updates = MenuItemBuilder::with_id("nav-updates", "Updates")
+        .accelerator("Alt+8")
+        .build(app)?;
+    let activity = MenuItemBuilder::with_id("nav-activity", "Activity")
+        .accelerator("Alt+9")
+        .build(app)?;
+    let refresh = MenuItemBuilder::with_id("refresh", "Refresh")
+        .accelerator("CmdOrCtrl+R")
+        .build(app)?;
+    let shortcuts = MenuItemBuilder::with_id("shortcuts", "Keyboard shortcuts")
+        .accelerator("CmdOrCtrl+/")
+        .build(app)?;
+
+    let app_menu = SubmenuBuilder::new(app, "Stacer Plus")
+        .item(&about)
+        .separator()
+        .item(&quit)
+        .build()?;
+    let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&overview)
+        .item(&cleaner)
+        .item(&startup)
+        .item(&services)
+        .item(&processes)
+        .item(&resources)
+        .separator()
+        .item(&installed)
+        .item(&updates)
+        .item(&activity)
+        .separator()
+        .item(&refresh)
+        .build()?;
+    let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&shortcuts)
+        .build()?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&app_menu)
+        .item(&view_menu)
+        .item(&help_menu)
+        .build()?;
+    app.set_menu(menu)?;
+    Ok(())
 }
 
-#[tauri::command]
-fn clean_selected(paths: Vec<String>, category_ids: Vec<String>) -> Result<Vec<CleanResult>, String> {
-    Ok(SystemCleaner::clean_items(paths, category_ids))
+fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
+    match event.id().as_ref() {
+        "nav-dashboard" => notify_ui(app, "navigate", "dashboard"),
+        "nav-cleaner" => notify_ui(app, "navigate", "cleaner"),
+        "nav-startup" => notify_ui(app, "navigate", "startup"),
+        "nav-services" => notify_ui(app, "navigate", "services"),
+        "nav-processes" => notify_ui(app, "navigate", "processes"),
+        "nav-resources" => notify_ui(app, "navigate", "resources"),
+        "nav-installed" => notify_ui(app, "navigate", "installed"),
+        "nav-updates" => notify_ui(app, "navigate", "updates"),
+        "nav-activity" => notify_ui(app, "navigate", "activity"),
+        "refresh" => notify_ui(app, "refresh", ""),
+        "shortcuts" => notify_ui(app, "help", "shortcuts"),
+        "about" => notify_ui(app, "help", "about"),
+        "quit" => {
+            if app.state::<OperationState>().is_busy() {
+                notify_ui(app, "close-blocked", "");
+            } else {
+                app.exit(0);
+            }
+        }
+        _ => {}
+    }
 }
 
-#[tauri::command]
-fn get_processes() -> Result<Vec<ProcessItem>, String> {
-    Ok(ProcessManager::list_processes())
-}
-
-#[tauri::command]
-fn kill_process(pid: u32, force: bool) -> Result<(), String> {
-    ProcessManager::terminate_process(pid, force)
-}
-
-#[tauri::command]
-fn get_services() -> Result<Vec<ServiceItem>, String> {
-    Ok(ServiceManager::list_services())
-}
-
-#[tauri::command]
-fn toggle_service(unit: String, action: String) -> Result<String, String> {
-    ServiceManager::toggle_service(&unit, &action)
-}
-
-#[tauri::command]
-fn get_startup_apps() -> Result<Vec<StartupAppItem>, String> {
-    Ok(StartupAppManager::list_apps())
-}
-
-#[tauri::command]
-fn toggle_startup_app(file_path: String, enable: bool) -> Result<(), String> {
-    StartupAppManager::toggle_app(&file_path, enable)
-}
-
-#[tauri::command]
-fn add_startup_app(name: String, exec: String, comment: String) -> Result<(), String> {
-    StartupAppManager::add_app(&name, &exec, &comment)
-}
-
-#[tauri::command]
-fn delete_startup_app(file_path: String) -> Result<(), String> {
-    StartupAppManager::delete_app(&file_path)
-}
-
-#[tauri::command]
-fn clean_ram() -> Result<String, String> {
-    system_info::clean_ram_caches()
+fn focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let system_tracker = SystemTracker::new();
-    let state: SystemState = Mutex::new(system_tracker);
-
-    tauri::Builder::default()
-        .manage(state)
-        .plugin(tauri_plugin_opener::init())
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(OperationState::new())
+        .manage(stacer::system_info::SystemState::new(
+            stacer::system_info::SystemTracker::new(),
+        ))
         .invoke_handler(tauri::generate_handler![
-            get_system_metrics,
-            clean_ram,
-            scan_cleaner,
-            clean_selected,
-            get_processes,
-            kill_process,
-            get_services,
-            toggle_service,
-            get_startup_apps,
-            toggle_startup_app,
-            add_startup_app,
-            delete_startup_app,
+            commands::get_system_metrics,
+            commands::scan_cleaner,
+            commands::clean_selected,
+            commands::clean_ram,
+            commands::get_processes,
+            commands::kill_process,
+            commands::get_services,
+            commands::toggle_service,
+            commands::get_startup_apps,
+            commands::toggle_startup_app,
+            commands::add_startup_app,
+            commands::edit_startup_app,
+            commands::delete_startup_app,
+            commands::get_overview,
+            commands::list_installed,
+            commands::list_largest,
+            commands::get_app_icon,
+            commands::list_updates,
+            commands::remove_app,
+            commands::apply_updates,
+            commands::refresh_repositories,
+            commands::apply_dist_upgrade,
+            commands::cleanup_flatpak_unused,
+            commands::list_snapshots,
+            commands::rollback_snapshot,
+            commands::get_operation_log,
+            commands::list_activity,
+            commands::clear_activity,
+            commands::export_inventory,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .setup(|app| {
+            build_menu(app.handle())?;
+            app.on_menu_event(handle_menu_event);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.app_handle().state::<OperationState>();
+                if state.is_busy() {
+                    api.prevent_close();
+                    notify_ui(window.app_handle(), "close-blocked", "");
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Stacer Plus");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            if app_handle.state::<OperationState>().is_busy() {
+                api.prevent_exit();
+                notify_ui(app_handle, "close-blocked", "");
+            }
+        }
+    });
 }

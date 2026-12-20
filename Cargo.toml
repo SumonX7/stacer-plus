@@ -1,0 +1,8 @@
+[workspace]
+members = ["shared", "ui", "src-tauri"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

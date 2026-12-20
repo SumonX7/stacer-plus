@@ -1,53 +1,62 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Stacer Plus",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "identifier": "com.spark.stacerplus",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "beforeDevCommand": "trunk serve --port 3000",
+    "devUrl": "http://localhost:3000",
+    "beforeBuildCommand": "trunk build --release",
+    "frontendDist": "../web"
   },
   "app": {
+    "withGlobalTauri": false,
     "windows": [
       {
+        "label": "main",
         "title": "Stacer Plus",
-        "width": 980,
-        "height": 680,
-        "minWidth": 900,
-        "minHeight": 600
+        "width": 1240,
+        "height": 820,
+        "minWidth": 360,
+        "minHeight": 560,
+        "center": true,
+        "resizable": true,
+        "fullscreen": false,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src 'none'; media-src 'none'; worker-src 'self'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
-    "shortDescription": "Modern Linux System Optimizer & Telemetry Monitor",
-    "longDescription": "Stacer Plus is a modern, ultra-fast, and memory-safe Linux System Optimizer and Telemetry Monitor built with Rust and Tauri v2.",
-    "category": "Utilities",
+    "targets": ["rpm", "deb"],
     "icon": [
       "icons/32x32.png",
-      "icons/64x64.png",
       "icons/128x128.png",
-      "icons/256x256.png",
-      "icons/512x512.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
+      "icons/128x128@2x.png",
+      "icons/icon.png"
     ],
+    "category": "Utility",
+    "shortDescription": "Optimize, clean and manage software on openSUSE Tumbleweed",
+    "longDescription": "Stacer Plus is a fast Rust system optimizer and app manager for openSUSE Tumbleweed GNOME. It shows live CPU, memory, disk and network telemetry, cleans caches and logs, manages startup apps, services and processes, and lists, updates and removes RPM, Flatpak and Snap software with visible logs and safety confirmations.",
     "linux": {
-      "rpm": {
-        "release": "1",
-        "postInstallScript": "../scripts/rpm-postinstall.sh",
+      "deb": {
         "files": {
-          "/usr/bin/stacer-plus-clean-ram": "../scripts/stacer-plus-clean-ram",
-          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "../scripts/com.spark.stacerplus.policy",
-          "/usr/share/polkit-1/rules.d/90-stacer-plus.rules": "../scripts/90-stacer-plus.rules",
-          "/usr/share/icons/hicolor/scalable/apps/stacer-plus.svg": "icons/stacer-plus.svg"
-        }
+          "/usr/bin/stacer-plus-clean-ram": "scripts/stacer-plus-clean-ram",
+          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "scripts/com.spark.stacerplus.policy",
+          "/usr/share/polkit-1/rules.d/90-stacer-plus.rules": "scripts/90-stacer-plus.rules"
+        },
+        "postInstallScript": "scripts/rpm-postinstall.sh"
+      },
+      "rpm": {
+        "files": {
+          "/usr/bin/stacer-plus-clean-ram": "scripts/stacer-plus-clean-ram",
+          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "scripts/com.spark.stacerplus.policy",
+          "/usr/share/polkit-1/rules.d/90-stacer-plus.rules": "scripts/90-stacer-plus.rules"
+        },
+        "postInstallScript": "scripts/rpm-postinstall.sh"
       }
     }
   }

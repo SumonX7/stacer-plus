@@ -1,0 +1,27 @@
+[package]
+name = "stacer-plus-ui"
+version = "1.2.2"
+edition = "2021"
+description = "Stacer Plus's Rust/Leptos webview interface, compiled to WebAssembly"
+
+[[bin]]
+name = "stacer-plus-ui"
+path = "src/main.rs"
+
+[dependencies]
+stacer-plus-shared = { path = "../shared" }
+leptos = { version = "0.8", features = ["csr"] }
+console_error_panic_hook = "0.1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+serde_json = "1"
+gloo-timers = { version = "0.3", features = ["futures"] }
+futures = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlDialogElement", "HtmlInputElement", "HtmlButtonElement", "KeyboardEvent", "Event", "EventTarget", "Storage", "Location", "Node", "DomTokenList", "MediaQueryList"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"

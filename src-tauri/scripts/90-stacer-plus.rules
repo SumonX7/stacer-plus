@@ -1,0 +1,13 @@
+// Stacer Plus: allow active local sessions to execute stacer-plus-clean-ram
+polkit.addRule(function(action, subject) {
+    if (!subject.active || !subject.local) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/bin/stacer-plus-clean-ram") {
+        return polkit.Result.YES;
+    }
+    if (action.id == "com.spark.stacerplus.clean-ram") {
+        return polkit.Result.YES;
+    }
+});

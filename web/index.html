@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#1f5fd0" />
+    <title>Stacer Plus</title>
+    <link rel="stylesheet" href="./app-787f1e7da29b8b72.css" integrity="sha384-ynsbIHWbD2zzy8lqmK27WVLIq6uDxDv8RyypqwTz1A5t52DKUsE/dZb5S9HF66FP"/>
+    
+    
+    
+<script type="module">
+import init, * as bindings from './stacer-plus-ui-347d700d154b6fb.js';
+
+const wasm = await init({ module_or_path: './stacer-plus-ui-91bb0d2f89f8beac_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+  <link rel="modulepreload" href="./stacer-plus-ui-347d700d154b6fb.js" crossorigin="anonymous" integrity="sha384-Cp/NlUTnGYKdCtoKHmm2SCRF0R8fIkRxz0qzXAjOUHm0GZ+MYGrZZXUDLthUfS0t"><link rel="preload" href="./stacer-plus-ui-91bb0d2f89f8beac_bg.wasm" crossorigin="anonymous" integrity="sha384-mQhqjSgHMraB5WYBxWzdGyUz7PCnMBcpIDc4kheCzL88zq0QPQro1PecwoiyClXU" as="fetch" type="application/wasm"></head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

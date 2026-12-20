@@ -1,10 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "Stacer Plus's main window gets core APIs only. All system work goes through Stacer Plus's narrow Rust commands; no shell, filesystem or dialog JavaScript APIs are exposed.",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "opener:default"
-  ]
+  "permissions": ["core:default"]
 }
