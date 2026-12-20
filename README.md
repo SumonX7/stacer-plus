@@ -4,6 +4,28 @@ Modern Linux system optimizer, cleaner and app manager for openSUSE Tumbleweed w
 
 Stacer Plus combines the Stacer Plus optimizer tools with the App Manager features in one window: a live dashboard, system cleaner, startup app, service and process management, live resource monitoring, and installed software management from RPM (zypper), Flatpak and Snap. Nothing is removed or changed until you confirm.
 
+## Screenshots
+
+| Dashboard | System Details & Largest Packages |
+| --- | --- |
+| ![Dashboard](docs/screenshots/01-dashboard.jpg) | ![Dashboard details](docs/screenshots/02-dashboard-details.png) |
+
+| System Cleaner | Startup Apps |
+| --- | --- |
+| ![System Cleaner](docs/screenshots/03-system-cleaner.png) | ![Startup Apps](docs/screenshots/04-startup-apps.png) |
+
+| Services | Processes |
+| --- | --- |
+| ![Services](docs/screenshots/05-services.png) | ![Processes](docs/screenshots/06-processes.png) |
+
+| Resources | Installed Software |
+| --- | --- |
+| ![Resources](docs/screenshots/07-resources.png) | ![Installed software](docs/screenshots/08-installed-software.png) |
+
+| Activity |
+| --- |
+| ![Activity](docs/screenshots/09-activity.png) |
+
 ## What it does
 
 - **Dashboard** — openSUSE release, kernel, GNOME version, CPU, memory, swap, root disk usage, largest installed packages and the status of each package source.
