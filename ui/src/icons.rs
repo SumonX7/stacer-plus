@@ -3,15 +3,12 @@ use leptos::prelude::*;
 #[component]
 pub fn Logo(#[prop(optional, into)] class: String) -> impl IntoView {
     view! {
-        <svg class=class viewBox="0 0 512 512" role="img" aria-label="Stacer Plus logo" focusable="false">
-            <rect x="24" y="24" width="464" height="464" rx="104" fill="#141A24"></rect>
-            <rect x="24" y="24" width="464" height="464" rx="104" fill="none" stroke="#2E3A52" stroke-width="6"></rect>
-            <path d="M132 300 A138 138 0 1 1 380 300" fill="none" stroke="#253049" stroke-width="34" stroke-linecap="round"></path>
-            <path d="M132 300 A138 138 0 0 1 322 160" fill="none" stroke="#1F5FD0" stroke-width="34" stroke-linecap="round"></path>
-            <circle cx="256" cy="286" r="20" fill="#F6F7F9"></circle>
-            <path d="M256 286 L308 214" stroke="#F6F7F9" stroke-width="18" stroke-linecap="round"></path>
-            <path d="M96 356 H184 L212 310 L246 396 L280 330 L302 356 H416" fill="none" stroke="#4C8BF0" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"></path>
-        </svg>
+        <img
+            class=class
+            src="./stacer-assets/logo.png"
+            alt="Stacer Plus logo"
+            draggable="false"
+        />
     }
 }
 
