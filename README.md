@@ -22,9 +22,9 @@ Stacer Plus combines the Stacer Plus optimizer tools with the App Manager featur
 | --- | --- |
 | ![Resources](docs/screenshots/07-resources.png) | ![Installed software](docs/screenshots/08-installed-software.png) |
 
-| Activity |
-| --- |
-| ![Activity](docs/screenshots/09-activity.png) |
+| Activity | Dashboard (Dark Mode) |
+| --- | --- |
+| ![Activity](docs/screenshots/09-activity.png) | ![Dashboard dark mode](docs/screenshots/10-dashboard-dark.png) |
 
 ## What it does
 
