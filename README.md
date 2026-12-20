@@ -6,25 +6,25 @@ Stacer Plus combines the Stacer Plus optimizer tools with the App Manager featur
 
 ## Screenshots
 
-| Dashboard | System Details & Largest Packages |
+| Dashboard (Light) | Dashboard (Dark) |
 | --- | --- |
-| ![Dashboard](docs/screenshots/01-dashboard.jpg) | ![Dashboard details](docs/screenshots/02-dashboard-details.png) |
+| ![Dashboard light mode](docs/screenshots/01-dashboard.jpg) | ![Dashboard dark mode](docs/screenshots/10-dashboard-dark.png) |
 
-| System Cleaner | Startup Apps |
+| System Details & Largest Packages | System Cleaner |
 | --- | --- |
-| ![System Cleaner](docs/screenshots/03-system-cleaner.png) | ![Startup Apps](docs/screenshots/04-startup-apps.png) |
+| ![Dashboard details](docs/screenshots/02-dashboard-details.png) | ![System Cleaner](docs/screenshots/03-system-cleaner.png) |
 
-| Services | Processes |
+| Startup Apps | Services |
 | --- | --- |
-| ![Services](docs/screenshots/05-services.png) | ![Processes](docs/screenshots/06-processes.png) |
+| ![Startup Apps](docs/screenshots/04-startup-apps.png) | ![Services](docs/screenshots/05-services.png) |
 
-| Resources | Installed Software |
+| Processes | Resources |
 | --- | --- |
-| ![Resources](docs/screenshots/07-resources.png) | ![Installed software](docs/screenshots/08-installed-software.png) |
+| ![Processes](docs/screenshots/06-processes.png) | ![Resources](docs/screenshots/07-resources.png) |
 
-| Activity | Dashboard (Dark Mode) |
+| Installed Software | Activity |
 | --- | --- |
-| ![Activity](docs/screenshots/09-activity.png) | ![Dashboard dark mode](docs/screenshots/10-dashboard-dark.png) |
+| ![Installed software](docs/screenshots/08-installed-software.png) | ![Activity](docs/screenshots/09-activity.png) |
 
 ## What it does
 
