@@ -130,5 +130,5 @@ jobs:
           mkdir -p "$SUM_DIR"
           gh release download "$TAG" --dir "$SUM_DIR" --clobber
           rm -f "$SUM_DIR/SHA256SUMS.txt"
-          (cd "$SUM_DIR" && sha256sum * | sort -k2 > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          gh release upload "$TAG" "$SUM_DIR/SHA256SUMS.txt" --clobber
+          (cd "$SUM_DIR" && sha256sum * | sort -k2 > ../SHA256SUMS.txt && cat ../SHA256SUMS.txt)
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
