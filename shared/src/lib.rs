@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+pub mod mirrors;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackageSource {
     Rpm,
     Flatpak,
     Snap,
+    Local,
 }
 
 impl PackageSource {
@@ -14,6 +17,7 @@ impl PackageSource {
             Self::Rpm => "rpm",
             Self::Flatpak => "flatpak",
             Self::Snap => "snap",
+            Self::Local => "local",
         }
     }
 
@@ -22,16 +26,58 @@ impl PackageSource {
             Self::Rpm => "RPM",
             Self::Flatpak => "Flatpak",
             Self::Snap => "Snap",
+            Self::Local => "Local",
         }
     }
+}
 
-    pub fn install_hint(self) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateAction {
+    Rpm,
+    DistUpgrade,
+    Flatpak,
+    Snap,
+}
+
+impl UpdateAction {
+    pub fn source(self) -> PackageSource {
         match self {
-            Self::Rpm => "zypper install",
-            Self::Flatpak => "flatpak install",
-            Self::Snap => "snap install",
+            Self::Rpm | Self::DistUpgrade => PackageSource::Rpm,
+            Self::Flatpak => PackageSource::Flatpak,
+            Self::Snap => PackageSource::Snap,
         }
     }
+}
+
+pub fn rpm_target(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("rpm:")?.splitn(3, ':');
+    let (name, arch, edition) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(format!("{name}.{arch}={edition}"))
+}
+
+pub fn rpm_remove_args(target: &str, clean: bool) -> Vec<String> {
+    let mut args = vec![
+        "--non-interactive".into(),
+        "--no-refresh".into(),
+        "remove".into(),
+    ];
+    args.push(
+        if clean {
+            "--clean-deps"
+        } else {
+            "--no-clean-deps"
+        }
+        .into(),
+    );
+    args.push(target.into());
+    args
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallReason {
+    Explicit,
+    Automatic,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,7 +92,7 @@ pub struct SourceStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledApp {
-    /// Stable id. Examples: `rpm:firefox`, `flatpak:system:org.mozilla.firefox`, `snap:code`.
+    /// RPM name:arch:edition or scoped Flatpak ref, never just the display name.
     pub id: String,
     pub name: String,
     pub display_name: String,
@@ -60,8 +106,16 @@ pub struct InstalledApp {
     /// Unix timestamp in seconds, when the package manager exposes it.
     pub installed_at: Option<i64>,
     pub is_app: bool,
+    #[serde(default)]
+    pub install_reason: Option<InstallReason>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub launcher_missing: bool,
     pub category: Option<String>,
     pub runtime: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
     pub protected: bool,
     pub protected_reason: Option<String>,
 }
@@ -95,9 +149,14 @@ pub struct UpdateItem {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatesPayload {
+    pub checked_at_ms: i64,
     pub items: Vec<UpdateItem>,
     pub sources: Vec<SourceStatus>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub incomplete_sources: Vec<PackageSource>,
+    #[serde(default)]
+    pub reboot_needed: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,15 +169,15 @@ pub struct Overview {
     pub desktop: Option<String>,
     pub gnome_version: Option<String>,
     pub hostname: String,
-    pub uptime_seconds: u64,
+    pub installation: Option<Installation>,
     pub cpu_model: String,
-    pub cpu_cores: u32,
-    pub memory_total_bytes: u64,
-    pub memory_available_bytes: u64,
-    pub swap_total_bytes: u64,
-    pub disk_total_bytes: u64,
-    pub disk_used_bytes: u64,
-    pub disk_free_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Installation {
+    pub timestamp_ms: i64,
+    pub estimated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,13 +211,35 @@ pub struct RemoveRequest {
     pub id: String,
     pub remove_unused_deps: bool,
     pub delete_data: bool,
+    #[serde(default)]
+    pub reviewed_changes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRequest {
     pub operation_id: String,
-    pub source: PackageSource,
+    pub action: UpdateAction,
+    #[serde(default)]
+    pub reviewed_plan: Option<UpdatePlan>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePlan {
+    pub changes: Vec<String>,
+    pub affected: usize,
+    pub download_bytes: Option<u64>,
+    pub reboot: bool,
+    pub restart: bool,
+    pub commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupRequest {
+    pub operation_id: String,
+    pub reviewed_plan: UpdatePlan,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,6 +283,8 @@ pub struct OperationResult {
 pub struct OperationLog {
     pub operation_id: Option<String>,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub progress: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -225,7 +308,9 @@ pub struct DiskInfo {
     pub name: String,
     pub mount_point: String,
     pub total_space: u64,
+    pub used_space: u64,
     pub available_space: u64,
+    pub reserved_space: u64,
     pub file_system: String,
     pub is_removable: bool,
 }
@@ -238,6 +323,8 @@ pub struct NetworkStats {
     pub tx_bytes: u64,
     pub rx_packets: u64,
     pub tx_packets: u64,
+    #[serde(default)]
+    pub is_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,26 +337,25 @@ pub struct UninstallSafety {
 
 impl UninstallSafety {
     pub fn for_app(app: &InstalledApp) -> Self {
-        if app.protected {
+        if app.read_only && !app.protected {
+            Self {
+                level: "unknown".into(),
+                label: "Read only".into(),
+                detail: app.protected_reason.clone().unwrap_or_default(),
+            }
+        } else if app.protected {
             Self {
                 level: "unsafe".to_string(),
-                label: "Unsafe to uninstall".to_string(),
+                label: "Protected".to_string(),
                 detail: app.protected_reason.clone().unwrap_or_else(|| {
                     "System or package manager depends on this package.".to_string()
                 }),
             }
-        } else if app.source == PackageSource::Rpm && !app.is_app {
-            Self {
-                level: "caution".to_string(),
-                label: "Use caution".to_string(),
-                detail: "System package or library. Other packages may depend on it.".to_string(),
-            }
         } else {
             Self {
-                level: "safe".to_string(),
-                label: "Safe to uninstall".to_string(),
-                detail: "Application package. Removing it will not touch core system components."
-                    .to_string(),
+                level: "unknown".to_string(),
+                label: "Impact not checked".to_string(),
+                detail: "Check the removal plan before uninstalling.".to_string(),
             }
         }
     }
@@ -278,6 +364,7 @@ impl UninstallSafety {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemMetrics {
+    pub sampled_at_ms: i64,
     pub os_name: String,
     pub kernel_version: String,
     pub os_version: String,
@@ -286,7 +373,7 @@ pub struct SystemMetrics {
     pub cpu_model: String,
     pub cpu_brand: String,
     pub cpu_count: usize,
-    pub cpu_physical_cores: usize,
+    pub cpu_physical_cores: Option<usize>,
     pub cpu_threads: usize,
     pub cpu_overall_usage: f32,
     pub cpu_cores: Vec<CpuCoreInfo>,
@@ -297,10 +384,10 @@ pub struct SystemMetrics {
     pub total_swap: u64,
     pub used_swap: u64,
     pub free_swap: u64,
-    pub current_download_speed: u64,
-    pub current_upload_speed: u64,
-    pub total_received_bytes: u64,
-    pub total_transmitted_bytes: u64,
+    pub current_download_speed: Option<u64>,
+    pub current_upload_speed: Option<u64>,
+    pub total_received_bytes: Option<u64>,
+    pub total_transmitted_bytes: Option<u64>,
     pub disks: Vec<DiskInfo>,
     pub networks: Vec<NetworkStats>,
 }
@@ -340,6 +427,8 @@ pub struct CleanCategoryScan {
     pub is_dangerous: bool,
 }
 
+pub const MAX_CLEAN_PATHS: usize = 2_000;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanResult {
@@ -358,6 +447,8 @@ pub struct ServiceItem {
     pub sub: String,
     pub description: String,
     pub is_enabled: bool,
+    #[serde(default)]
+    pub unit_file_state: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -369,6 +460,8 @@ pub struct StartupAppItem {
     pub exec: String,
     pub enabled: bool,
     pub is_system_wide: bool,
+    #[serde(default)]
+    pub is_override: bool,
     #[serde(default)]
     pub delay_seconds: u32,
 }
@@ -399,6 +492,10 @@ pub struct SnapshotItem {
     pub cleanup: String,
     pub description: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub can_rollback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -426,8 +523,12 @@ mod safety_tests {
             size_bytes: 0,
             installed_at: None,
             is_app,
+            install_reason: None,
+            aliases: Vec::new(),
+            launcher_missing: false,
             category: None,
             runtime: None,
+            read_only: false,
             protected,
             protected_reason: protected.then(|| "Core package".to_string()),
         }
@@ -437,24 +538,22 @@ mod safety_tests {
     fn protected_packages_are_marked_unsafe() {
         let safety = UninstallSafety::for_app(&app(PackageSource::Rpm, true, true));
         assert_eq!(safety.level, "unsafe");
-        assert_eq!(safety.label, "Unsafe to uninstall");
+        assert_eq!(safety.label, "Protected");
         assert_eq!(safety.detail, "Core package");
     }
 
     #[test]
-    fn non_application_system_packages_are_caution() {
+    fn packages_without_launchers_are_not_classified_as_risky() {
         let safety = UninstallSafety::for_app(&app(PackageSource::Rpm, false, false));
-        assert_eq!(safety.level, "caution");
-        assert_eq!(safety.label, "Use caution");
+        assert_eq!(safety.level, "unknown");
     }
 
     #[test]
-    fn desktop_apps_and_flatpaks_are_safe() {
+    fn a_desktop_launcher_does_not_guarantee_a_safe_removal() {
         let rpm_app = UninstallSafety::for_app(&app(PackageSource::Rpm, true, false));
-        assert_eq!(rpm_app.level, "safe");
-        assert_eq!(rpm_app.label, "Safe to uninstall");
+        assert_eq!(rpm_app.level, "unknown");
 
         let flatpak = UninstallSafety::for_app(&app(PackageSource::Flatpak, true, false));
-        assert_eq!(flatpak.level, "safe");
+        assert_ne!(flatpak.level, "safe");
     }
 }

@@ -1,8 +1,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use wasm_bindgen::JsCast;
 use serde::Serialize;
-use stacer_plus_shared::{CleanCategoryScan, CleanResult};
+use stacer_plus_shared::{CleanCategoryScan, CleanResult, MAX_CLEAN_PATHS};
+use wasm_bindgen::JsCast;
 
 use crate::bridge;
 use crate::components::{ErrorPanel, PageHead, SkeletonRows, Spinner};
@@ -16,6 +16,72 @@ struct CleanRequest {
     category_ids: Vec<String>,
 }
 
+fn clean_batches(
+    paths: Vec<String>,
+    category_ids: Vec<String>,
+) -> impl Iterator<Item = CleanRequest> {
+    let batches = paths.len().div_ceil(MAX_CLEAN_PATHS).max(1);
+    let mut paths = paths.into_iter();
+    (0..batches).map(move |index| {
+        let mut category_ids = category_ids.clone();
+        if index + 1 < batches {
+            category_ids.retain(|id| id != "journal_logs");
+        }
+        CleanRequest {
+            paths: paths.by_ref().take(MAX_CLEAN_PATHS).collect(),
+            category_ids,
+        }
+    })
+}
+
+fn safe_selection(categories: &[CleanCategoryScan]) -> Vec<String> {
+    categories
+        .iter()
+        .filter(|c| !c.is_dangerous && c.id != "trash" && c.file_count > 0)
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+fn clean_feedback(results: &[CleanResult]) -> (String, ToastTone) {
+    let mut freed = 0;
+    let mut skipped = 0;
+    let mut failed = 0;
+    let mut succeeded = 0;
+    for result in results {
+        if result.category_id == "skipped" {
+            skipped += result.failed_count;
+        } else {
+            freed += result.freed_bytes;
+            failed += result.failed_count;
+            succeeded += result.success_count;
+        }
+    }
+    let mut message = if freed == 0 {
+        "No space freed.".to_string()
+    } else if results.iter().any(|r| r.category_id == "journal_logs") {
+        format!("Estimated space freed: {}.", format_bytes(freed))
+    } else {
+        format!("Freed {}.", format_bytes(freed))
+    };
+    if skipped > 0 {
+        message.push_str(&format!(
+            " Skipped {}.",
+            pluralize(skipped, "item", "items")
+        ));
+    }
+    if failed > 0 {
+        message.push_str(&format!(" {} failed.", pluralize(failed, "item", "items")));
+    }
+    let tone = if succeeded == 0 && failed > 0 {
+        ToastTone::Error
+    } else if skipped > 0 || failed > 0 || succeeded == 0 || freed == 0 {
+        ToastTone::Info
+    } else {
+        ToastTone::Success
+    };
+    (message, tone)
+}
+
 #[component]
 pub fn CleanerScreen(state: AppState) -> impl IntoView {
     let selected = RwSignal::new(Vec::<String>::new());
@@ -27,15 +93,13 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
         let Load::Ready(categories) = state.cleaner.get() else {
             return;
         };
+        confirming.set(false);
         if !initialised.get_value() {
             initialised.set_value(true);
-            selected.set(
-                categories
-                    .iter()
-                    .filter(|category| !category.is_dangerous && category.file_count > 0)
-                    .map(|category| category.id.clone())
-                    .collect(),
-            );
+            selected.set(safe_selection(&categories));
+        } else {
+            // A rescan may contain newly discarded files that were never reviewed.
+            selected.update(|ids| ids.retain(|id| id != "trash"));
         }
     });
 
@@ -107,34 +171,30 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
         confirming.set(false);
         state.cleaner_busy.set(true);
         spawn_local(async move {
-            let request = CleanRequest {
-                paths,
-                category_ids,
-            };
-            let result = bridge::call::<Vec<CleanResult>>("clean_selected", bridge::args(&request)).await;
-            state.cleaner_busy.set(false);
-            match result {
-                Ok(results) => {
-                    let freed: u64 = results.iter().map(|item| item.freed_bytes).sum();
-                    let failed: usize = results.iter().map(|item| item.failed_count).sum();
-                    if failed > 0 {
-                        state.toast(
-                            format!(
-                                "Freed {}; {} could not be removed.",
-                                format_bytes(freed),
-                                failed
-                            ),
-                            ToastTone::Info,
-                        );
-                    } else {
-                        state.toast(format!("Freed {}.", format_bytes(freed)), ToastTone::Success);
+            let mut results = Vec::new();
+            let mut stopped = None;
+            for request in clean_batches(paths, category_ids) {
+                match bridge::call::<Vec<CleanResult>>("clean_selected", bridge::args(&request))
+                    .await
+                {
+                    Ok(batch) => results.extend(batch),
+                    Err(error) => {
+                        stopped = Some(error.message);
+                        break;
                     }
-                    state.reload_cleaner();
-                }
-                Err(error) => {
-                    state.toast(error.message, ToastTone::Error);
                 }
             }
+            state.cleaner_busy.set(false);
+            let (message, tone) = clean_feedback(&results);
+            match stopped {
+                Some(error) if results.is_empty() => state.toast(error, ToastTone::Error),
+                Some(error) => state.toast(
+                    format!("Cleaning stopped. {message} {error}"),
+                    ToastTone::Error,
+                ),
+                None => state.toast(message, tone),
+            }
+            state.reload_cleaner();
         });
     };
 
@@ -148,6 +208,9 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
             ram_busy.set(false);
             match result {
                 Ok(message) => state.toast(message, ToastTone::Success),
+                Err(error) if error.code == "cancelled" => {
+                    state.toast(error.message, ToastTone::Info)
+                }
                 Err(error) => state.toast(error.message, ToastTone::Error),
             }
         });
@@ -174,7 +237,7 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
                 <div class="panel-body cleaner-ram-body">
                     <div>
                         <h2>"Clean RAM"</h2>
-                        <p class="panel-sub">"Drops reclaimable page caches and asks the kernel to flush buffers. Open applications are not closed."</p>
+                        <p class="panel-sub">"Clears system file caches after confirmation. Apps stay open and may slow down while caches refill."</p>
                     </div>
                     <button
                         type="button"
@@ -204,30 +267,21 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
                 }
                 .into_any(),
                 Load::Ready(categories) => {
-                    let total_bytes: u64 = categories.iter().filter(|c| !c.is_dangerous).map(|c| c.total_bytes).sum();
                     let has_items = categories.iter().any(|c| c.file_count > 0);
                     view! {
                         <div class="cleaner-toolbar">
                             <span class="cleaner-summary">
-                                {format!(
-                                    "{} reclaimable across {}",
-                                    format_bytes(total_bytes),
-                                    pluralize(categories.iter().filter(|c| c.file_count > 0).count(), "category", "categories"),
+                                {move || format!(
+                                    "Estimated savings: {} across {}",
+                                    format_bytes(selected_bytes.get()),
+                                    pluralize(selected_count.get(), "category", "categories"),
                                 )}
                             </span>
                             <div class="cleaner-toolbar-actions">
                                 <button
                                     type="button"
                                     class="btn btn--ghost"
-                                    on:click=move |_| {
-                                        selected.set(
-                                            ready()
-                                                .iter()
-                                                .filter(|category| !category.is_dangerous && category.file_count > 0)
-                                                .map(|category| category.id.clone())
-                                                .collect(),
-                                        );
-                                    }
+                                    on:click=move |_| selected.set(safe_selection(&ready()))
                                 >
                                     "Select safe"
                                 </button>
@@ -249,10 +303,7 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
                                     } else {
                                         view! { <Icon name="trash" size=18 /> }.into_any()
                                     }}
-                                    {move || format!(
-                                        "Clean selected ({})",
-                                        format_bytes(selected_bytes.get()),
-                                    )}
+                                    "Clean selected"
                                 </button>
                             </div>
                         </div>
@@ -282,10 +333,9 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
                 let count = selected_count.get();
                 let file_count = selected_file_count.get();
                 let bytes = selected_bytes.get();
-                let has_journal = selected_items
-                    .get()
-                    .iter()
-                    .any(|category| category.id == "journal_logs");
+                let items = selected_items.get();
+                let has_journal = items.iter().any(|category| category.id == "journal_logs");
+                let has_trash = items.iter().any(|category| category.id == "trash");
                 let confirm_btn_label = match (file_count > 0, has_journal) {
                     (true, true) => format!("Delete {} and vacuum logs", pluralize(file_count, "file", "files")),
                     (true, false) => format!("Delete {}", pluralize(file_count, "file", "files")),
@@ -297,11 +347,13 @@ pub fn CleanerScreen(state: AppState) -> impl IntoView {
                         <h2>"Remove selected files?"</h2>
                         <p>
                             {format!(
-                                "{} in {} will be cleaned. This cannot be undone.",
+                                "Estimated savings: {} across {}. This cannot be undone.",
                                 format_bytes(bytes),
                                 pluralize(count, "selected category", "selected categories"),
                             )}
                         </p>
+                        {has_trash.then(|| view! { <p>"Selected Trash items will be permanently deleted."</p> })}
+                        {has_journal.then(|| view! { <p>"Only archived logs can be removed. Actual savings may be lower."</p> })}
                         <div class="confirm-actions">
                             <button
                                 type="button"
@@ -360,7 +412,7 @@ fn clean_card(
             <label class="cleaner-card-check">
                 <input
                     type="checkbox"
-                    checked=checked
+                    prop:checked=checked
                     disabled=disabled
                     on:change=move |event| {
                         let checked = event
@@ -392,10 +444,87 @@ fn clean_card(
             <div class="cleaner-card-meta">
                 <span class="cleaner-card-size">{format_bytes(category.total_bytes)}</span>
                 <span class="cleaner-card-count">
-                    {format!("{} {}", category.file_count, if category.file_count == 1 { "file" } else { "files" })}
+                    {if category.id == "journal_logs" {
+                        "Estimate".to_string()
+                    } else {
+                        pluralize(category.file_count, "file", "files")
+                    }}
                 </span>
             </div>
         </article>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_keep_trash_consent_and_run_the_journal_once() {
+        let categories = vec!["trash".to_string(), "journal_logs".to_string()];
+        for count in [0, 1, 2_000, 2_001, 4_001] {
+            let paths: Vec<_> = (0..count).map(|i| i.to_string()).collect();
+            let batches: Vec<_> = clean_batches(paths.clone(), categories.clone()).collect();
+            assert_eq!(batches.len(), paths.len().div_ceil(2_000).max(1));
+            assert_eq!(
+                batches
+                    .iter()
+                    .filter(|b| b.category_ids.contains(&categories[1]))
+                    .count(),
+                1
+            );
+            assert!(batches
+                .iter()
+                .all(|b| b.paths.len() <= 2_000 && b.category_ids.contains(&categories[0])));
+            assert_eq!(
+                batches
+                    .into_iter()
+                    .flat_map(|b| b.paths)
+                    .collect::<Vec<_>>(),
+                paths
+            );
+        }
+    }
+
+    #[test]
+    fn safe_selection_requires_separate_consent_for_trash() {
+        let cache = CleanCategoryScan {
+            id: "dev_cache".into(),
+            name: String::new(),
+            description: String::new(),
+            file_count: 1,
+            total_bytes: 42,
+            items: vec![],
+            is_dangerous: false,
+        };
+        let trash = CleanCategoryScan {
+            id: "trash".into(),
+            ..cache.clone()
+        };
+        assert_eq!(safe_selection(&[cache, trash]), ["dev_cache"]);
+    }
+
+    #[test]
+    fn skipped_items_never_produce_a_success_toast() {
+        let mut results = vec![CleanResult {
+            category_id: "skipped".into(),
+            success_count: 0,
+            failed_count: 3,
+            freed_bytes: 0,
+        }];
+        let (message, tone) = clean_feedback(&results);
+        assert_ne!(tone, ToastTone::Success);
+        assert!(message.contains("3") && message.to_lowercase().contains("skipped"));
+        results.push(CleanResult {
+            category_id: "files".into(),
+            success_count: 1,
+            failed_count: 0,
+            freed_bytes: 42,
+        });
+        let (message, tone) = clean_feedback(&results);
+        assert_ne!(tone, ToastTone::Success);
+        assert!(message.contains("42 B") && message.contains("3"));
+        assert_eq!(clean_feedback(&results[1..]).1, ToastTone::Success);
+    }
 }

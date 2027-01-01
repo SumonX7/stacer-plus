@@ -19,7 +19,7 @@ pub fn ActivityScreen(state: AppState) -> impl IntoView {
         <div class="screen">
             <PageHead
                 title="Activity"
-                subtitle="Every change Stacer Plus ran, newest first, with its full output."
+                subtitle="The last 100 package and snapshot operations, with up to 400 lines of output each."
             >
                 <button
                     type="button"
@@ -60,7 +60,7 @@ fn ready_activity(state: AppState, entries: Vec<ActivityEntry>) -> AnyView {
             <EmptyState
                 icon="history"
                 title="No changes yet"
-                message="Uninstalls, updates and repository refreshes run from Stacer Plus are recorded here with their full output."
+                message="Package removals, updates, repository refreshes and snapshot rollbacks appear here."
             >
                 <button
                     type="button"

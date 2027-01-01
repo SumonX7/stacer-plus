@@ -86,12 +86,13 @@ pub fn install_bridge<F>(handler: F)
 where
     F: Fn(String, String) + 'static,
 {
-    let closure = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |channel: JsValue, payload: JsValue| {
-        handler(
-            channel.as_string().unwrap_or_default(),
-            payload.as_string().unwrap_or_default(),
-        );
-    });
+    let closure =
+        Closure::<dyn FnMut(JsValue, JsValue)>::new(move |channel: JsValue, payload: JsValue| {
+            handler(
+                channel.as_string().unwrap_or_default(),
+                payload.as_string().unwrap_or_default(),
+            );
+        });
     let global: JsValue = js_sys::global().into();
     let _ = Reflect::set(
         &global,

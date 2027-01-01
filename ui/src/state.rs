@@ -3,9 +3,9 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use stacer_plus_shared::{
-    ActivityEntry, CleanCategoryScan, IpcError, InstalledApp, InstalledPayload, OperationLog,
-    Overview, PackageSource, ProcessItem, ServiceItem, SnapshotItem, StartupAppItem,
-    SystemMetrics, UpdatesPayload,
+    ActivityEntry, CleanCategoryScan, InstalledApp, InstalledPayload, IpcError, OperationLog,
+    Overview, PackageSource, ProcessItem, ServiceItem, SnapshotItem, StartupAppItem, SystemMetrics,
+    UpdatesPayload,
 };
 
 use crate::bridge;
@@ -64,6 +64,45 @@ pub enum Load<T> {
     Failed(IpcError),
 }
 
+#[derive(Clone)]
+pub struct LastSample<T> {
+    pub data: Option<T>,
+    pub error: Option<IpcError>,
+}
+
+impl<T> LastSample<T> {
+    fn record(&mut self, result: Result<T, IpcError>) {
+        match result {
+            Ok(data) => {
+                self.data = Some(data);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
+
+#[test]
+fn failed_metrics_preserve_only_the_last_success_until_recovery() {
+    let mut metrics = LastSample {
+        data: None,
+        error: None,
+    };
+    let failure = IpcError::new("metrics_failed", "Cannot sample");
+    metrics.record(Err(failure.clone()));
+    assert!(metrics.data.is_none());
+    assert_eq!(metrics.error.as_ref(), Some(&failure));
+    metrics.record(Ok(42));
+    assert!(metrics.error.is_none());
+    metrics.record(Err(failure.clone()));
+    metrics.record(Err(failure));
+    assert_eq!(metrics.data, Some(42));
+    assert!(metrics.error.is_some());
+    metrics.record(Ok(71));
+    assert_eq!(metrics.data, Some(71));
+    assert!(metrics.error.is_none());
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum HelpKind {
     Shortcuts,
@@ -73,7 +112,12 @@ pub enum HelpKind {
 #[derive(Clone, PartialEq)]
 pub enum PendingDialog {
     Remove(InstalledApp),
-    Update { source: PackageSource, count: usize },
+    Update {
+        action: stacer_plus_shared::UpdateAction,
+        visible: usize,
+        listed: usize,
+    },
+    Cleanup,
     Refresh,
     Rollback(SnapshotItem),
 }
@@ -124,11 +168,69 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstalledScope {
+    All,
+    Apps,
+    Tools,
+    Components,
+    Runtimes,
+    Launchers,
+    Leftovers,
+    Explicit,
+    Automatic,
+    Protected,
+}
+
+impl InstalledScope {
+    pub fn includes(self, app: &InstalledApp) -> bool {
+        use stacer_plus_shared::InstallReason;
+        match self {
+            Self::All => true,
+            Self::Apps => {
+                app.is_app && !Self::Launchers.includes(app) && !Self::Leftovers.includes(app)
+            }
+            Self::Tools => {
+                !app.is_app
+                    && (app.source == PackageSource::Rpm
+                        || (app.source == PackageSource::Snap && !app.protected))
+            }
+            Self::Components => app.source == PackageSource::Rpm && !app.is_app,
+            Self::Runtimes => {
+                !app.is_app
+                    && (app.source == PackageSource::Flatpak
+                        || (app.source == PackageSource::Snap && app.protected))
+            }
+            Self::Launchers => {
+                app.source == PackageSource::Local
+                    && !Self::Leftovers.includes(app)
+                    && (app.launcher_missing || !app.is_app)
+            }
+            Self::Leftovers => {
+                app.source == PackageSource::Local && app.id.starts_with("local-residue:")
+            }
+            Self::Explicit => {
+                app.source == PackageSource::Rpm
+                    && app.install_reason == Some(InstallReason::Explicit)
+            }
+            Self::Automatic => {
+                app.source == PackageSource::Rpm
+                    && app.install_reason == Some(InstallReason::Automatic)
+            }
+            Self::Protected => app.protected,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
+    pub installed_scope: RwSignal<InstalledScope>,
+    installed_scan: RwSignal<u64>,
+    updates_scan: RwSignal<u64>,
     pub route: RwSignal<Route>,
     pub overview: RwSignal<Load<Overview>>,
-    pub metrics: RwSignal<Load<SystemMetrics>>,
+    pub metrics: RwSignal<LastSample<SystemMetrics>>,
+    pub metrics_busy: RwSignal<bool>,
     pub cleaner: RwSignal<Load<Vec<CleanCategoryScan>>>,
     pub cleaner_busy: RwSignal<bool>,
     pub processes: RwSignal<Load<Vec<ProcessItem>>>,
@@ -158,8 +260,15 @@ impl AppState {
         });
         Self {
             route: RwSignal::new(Route::Dashboard),
+            installed_scope: RwSignal::new(InstalledScope::All),
+            installed_scan: RwSignal::new(0),
+            updates_scan: RwSignal::new(0),
             overview: RwSignal::new(Load::Loading),
-            metrics: RwSignal::new(Load::Loading),
+            metrics: RwSignal::new(LastSample {
+                data: None,
+                error: None,
+            }),
+            metrics_busy: RwSignal::new(false),
             cleaner: RwSignal::new(Load::Loading),
             cleaner_busy: RwSignal::new(false),
             processes: RwSignal::new(Load::Loading),
@@ -181,24 +290,17 @@ impl AppState {
 
     pub fn bootstrap(self) {
         self.apply_theme(self.theme.get_untracked());
-        self.load_all(false);
+        self.load_dashboard(false);
+        self.load_largest(false);
         self.start_metrics_poll();
     }
 
     fn start_metrics_poll(self) {
         spawn_local(async move {
             loop {
-                // Delay first tick because bootstrap() already calls load_all(false).
+                // The dashboard already requested the first sample.
                 TimeoutFuture::new(2_000).await;
-                if let Ok(metrics) = fetch_metrics().await {
-                    self.metrics.set(Load::Ready(metrics));
-                } else if !matches!(self.metrics.get_untracked(), Load::Ready(_)) {
-                    self.metrics
-                        .set(Load::Failed(IpcError::new(
-                            "metrics_failed",
-                            "Live system metrics are unavailable.",
-                        )));
-                }
+                self.reload_metrics();
             }
         });
     }
@@ -210,8 +312,8 @@ impl AppState {
         {
             let _ = root.set_attribute("data-theme", theme.as_str());
         }
-        if let Some(storage) = web_sys::window()
-            .and_then(|window| window.local_storage().ok().flatten())
+        if let Some(storage) =
+            web_sys::window().and_then(|window| window.local_storage().ok().flatten())
         {
             let _ = storage.set_item("stacer-plus-theme", theme.as_str());
         }
@@ -223,7 +325,15 @@ impl AppState {
         self.apply_theme(next);
     }
 
+    pub fn browse(self, scope: InstalledScope) {
+        self.navigate(Route::Installed);
+        self.installed_scope.set(scope);
+    }
+
     pub fn navigate(self, route: Route) {
+        if route == Route::Installed {
+            self.installed_scope.set(InstalledScope::All);
+        }
         self.route.set(route);
         match route {
             Route::Cleaner if matches!(self.cleaner.get_untracked(), Load::Loading) => {
@@ -238,10 +348,10 @@ impl AppState {
             Route::Processes if matches!(self.processes.get_untracked(), Load::Loading) => {
                 self.reload_processes();
             }
-            Route::Installed if matches!(self.installed.get_untracked(), Load::Loading) => {
+            Route::Installed if !matches!(self.installed.get_untracked(), Load::Ready(_)) => {
                 self.reload_installed();
             }
-            Route::Updates if matches!(self.updates.get_untracked(), Load::Loading) => {
+            Route::Updates if !matches!(self.updates.get_untracked(), Load::Ready(_)) => {
                 self.reload_updates();
             }
             Route::Snapshots if matches!(self.snapshots.get_untracked(), Load::Loading) => {
@@ -267,14 +377,19 @@ impl AppState {
         timeout.forget();
     }
 
-    /// Refreshes the fast dashboard data (overview, activity and live metrics)
-    /// together. Package and update scans stay on demand so they never block
-    /// the first paint.
     pub fn load_all(self, announce: bool) {
+        self.reload_installed();
+        self.reload_updates();
+        self.reload_snapshots();
+        self.reload_largest();
+        self.load_dashboard(announce);
+    }
+
+    fn load_dashboard(self, announce: bool) {
         self.refreshing.set(true);
         spawn_local(async move {
-            let (overview, activity, metrics) =
-                futures::join!(fetch_overview(), fetch_activity(), fetch_metrics());
+            let (overview, activity, metrics_error) =
+                futures::join!(fetch_overview(), fetch_activity(), self.refresh_metrics());
             let mut first_error: Option<String> = None;
             let mut note_error = |error: &IpcError| {
                 if first_error.is_none() {
@@ -282,8 +397,16 @@ impl AppState {
                 }
             };
             apply_result(self.overview, overview, &mut note_error);
-            apply_result(self.activity, activity, &mut note_error);
-            apply_result(self.metrics, metrics, &mut note_error);
+            self.activity.set(match activity {
+                Ok(entries) => Load::Ready(entries),
+                Err(error) => {
+                    note_error(&error);
+                    Load::Failed(error)
+                }
+            });
+            if let Some(error) = metrics_error {
+                note_error(&error);
+            }
             if matches!(self.cleaner.get_untracked(), Load::Ready(_)) {
                 self.reload_cleaner();
             }
@@ -304,12 +427,15 @@ impl AppState {
                 }
             }
         });
-        self.reload_largest();
     }
 
     pub fn reload_largest(self) {
+        self.load_largest(true);
+    }
+
+    fn load_largest(self, force: bool) {
         spawn_local(async move {
-            match fetch_largest().await {
+            match fetch_largest(force).await {
                 Ok(items) => self.largest.set(Load::Ready(items)),
                 Err(error) => {
                     if !matches!(self.largest.get_untracked(), Load::Ready(_)) {
@@ -343,9 +469,14 @@ impl AppState {
     }
 
     pub fn reload_installed(self) {
+        let scan = self.installed_scan.get_untracked() + 1;
+        self.installed_scan.set(scan);
         self.installed.set(Load::Loading);
         spawn_local(async move {
             let result = fetch_installed().await;
+            if self.installed_scan.get_untracked() != scan {
+                return;
+            }
             self.installed.set(match result {
                 Ok(value) => Load::Ready(value),
                 Err(error) => Load::Failed(error),
@@ -354,9 +485,14 @@ impl AppState {
     }
 
     pub fn reload_updates(self) {
+        let scan = self.updates_scan.get_untracked() + 1;
+        self.updates_scan.set(scan);
         self.updates.set(Load::Loading);
         spawn_local(async move {
             let result = fetch_updates().await;
+            if self.updates_scan.get_untracked() != scan {
+                return;
+            }
             self.updates.set(match result {
                 Ok(value) => Load::Ready(value),
                 Err(error) => Load::Failed(error),
@@ -366,21 +502,30 @@ impl AppState {
 
     pub fn reload_activity(self) {
         spawn_local(async move {
-            if let Ok(entries) = fetch_activity().await {
-                self.activity.set(Load::Ready(entries));
-            }
+            self.activity.set(match fetch_activity().await {
+                Ok(entries) => Load::Ready(entries),
+                Err(error) => Load::Failed(error),
+            });
         });
     }
 
     pub fn reload_metrics(self) {
-        self.metrics.set(Load::Loading);
         spawn_local(async move {
-            let result = fetch_metrics().await;
-            self.metrics.set(match result {
-                Ok(value) => Load::Ready(value),
-                Err(error) => Load::Failed(error),
-            });
+            self.refresh_metrics().await;
         });
+    }
+
+    async fn refresh_metrics(self) -> Option<IpcError> {
+        // Poll, manual refresh and Refresh all share a single in-flight sample.
+        if self.metrics_busy.get_untracked() {
+            return None;
+        }
+        self.metrics_busy.set(true);
+        let result = fetch_metrics().await;
+        let error = result.as_ref().err().cloned();
+        self.metrics.update(|metrics| metrics.record(result));
+        self.metrics_busy.set(false);
+        error
     }
 
     pub fn reload_cleaner(self) {
@@ -411,13 +556,10 @@ impl AppState {
 
     pub fn reload_services(self) {
         spawn_local(async move {
-            let result = fetch_services().await;
-            if result.is_ok() || !matches!(self.services.get_untracked(), Load::Ready(_)) {
-                self.services.set(match result {
-                    Ok(value) => Load::Ready(value),
-                    Err(error) => Load::Failed(error),
-                });
-            }
+            self.services.set(match fetch_services().await {
+                Ok(value) => Load::Ready(value),
+                Err(error) => Load::Failed(error),
+            });
         });
     }
 
@@ -475,8 +617,12 @@ async fn fetch_installed() -> Result<InstalledPayload, IpcError> {
     bridge::call("list_installed", bridge::empty_args()).await
 }
 
-async fn fetch_largest() -> Result<Vec<InstalledApp>, IpcError> {
-    bridge::call("list_largest", bridge::empty_args()).await
+async fn fetch_largest(force: bool) -> Result<Vec<InstalledApp>, IpcError> {
+    #[derive(serde::Serialize)]
+    struct LargestArgs {
+        force: bool,
+    }
+    bridge::call("list_largest", bridge::args(&LargestArgs { force })).await
 }
 
 async fn fetch_updates() -> Result<UpdatesPayload, IpcError> {
@@ -502,7 +648,12 @@ fn stored_theme() -> Option<Theme> {
 
 fn system_prefers_dark() -> bool {
     web_sys::window()
-        .and_then(|window| window.match_media("(prefers-color-scheme: dark)").ok().flatten())
+        .and_then(|window| {
+            window
+                .match_media("(prefers-color-scheme: dark)")
+                .ok()
+                .flatten()
+        })
         .map(|query| query.matches())
         .unwrap_or(false)
 }

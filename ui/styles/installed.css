@@ -1,0 +1,118 @@
+/* Installed screen: source tabs, dense filters, and the master/detail layout. */
+
+.installed-screen {
+  min-width: 0;
+}
+
+.installed-screen .toolbar-panel {
+  min-width: 0;
+}
+
+.installed-screen .toolbar-panel > .segmented {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow: visible;
+  border: 0;
+  background: transparent;
+}
+
+.installed-screen .toolbar-panel > .segmented .segmented-btn {
+  min-height: 36px;
+  flex: 1 1 auto;
+  justify-content: center;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.installed-screen .toolbar-panel > .segmented .segmented-btn + .segmented-btn {
+  border-left: 1px solid var(--border-strong);
+}
+
+.installed-screen .toolbar-panel > .segmented .segmented-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.installed-screen .toolbar-row {
+  min-width: 0;
+}
+
+.installed-screen .search-field,
+.installed-screen .sort-field {
+  min-width: 0;
+}
+
+.installed-screen .sort-field .select {
+  min-width: 0;
+}
+
+.installed-screen .installed-layout,
+.installed-screen .installed-main,
+.installed-screen .list-panel {
+  min-width: 0;
+}
+
+.installed-screen .package-row {
+  min-width: 0;
+}
+
+.installed-screen .detail-panel {
+  overscroll-behavior: contain;
+}
+
+.installed-screen .detail-panel .icon-btn {
+  flex: none;
+}
+
+@media (max-width: 600px) {
+  .installed-screen .toolbar-row {
+    align-items: stretch;
+  }
+
+  .installed-screen .toolbar-row .search-field {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .installed-screen .toolbar-row .sort-field {
+    flex: 1 1 auto;
+  }
+
+  .installed-screen .toolbar-row .sort-field .select {
+    flex: 1 1 auto;
+  }
+
+  .installed-screen .toolbar-panel > .segmented .segmented-btn {
+    padding-inline: 9px;
+  }
+}
+
+@media (max-width: 390px) {
+  .installed-screen .toolbar-panel > .segmented {
+    gap: 4px;
+  }
+
+  .installed-screen .toolbar-panel > .segmented .segmented-btn {
+    padding-inline: 7px;
+    font-size: 12.5px;
+  }
+
+}
+
+@media (pointer: coarse) {
+  .installed-screen .segmented-btn,
+  .installed-screen .package-row,
+  .installed-screen .search-clear {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .installed-screen .package-row {
+    transition: none;
+  }
+}

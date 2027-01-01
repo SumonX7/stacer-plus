@@ -13,57 +13,44 @@ use system_info::{clean_ram_caches, SystemState};
 use crate::commands::IpcResult;
 
 pub fn metrics(state: &SystemState) -> IpcResult<SystemMetrics> {
-    let mut tracker = state
-        .lock()
-        .map_err(|_| crate::commands::error("metrics_failed", "Stacer Plus's metrics tracker is unavailable."))?;
-    Ok(tracker.collect_metrics())
+    let mut tracker = state.lock().map_err(|_| {
+        crate::commands::error(
+            "metrics_failed",
+            "Stacer Plus's metrics tracker is unavailable.",
+        )
+    })?;
+    tracker.collect_metrics()
 }
 
 pub fn scan_cleaner() -> IpcResult<Vec<CleanCategoryScan>> {
-    Ok(cleaner::SystemCleaner::scan_categories())
+    cleaner::SystemCleaner::scan_categories()
+        .map_err(|message| crate::commands::error("unsafe_cache_root", message))
 }
 
-pub fn clean_selected(paths: Vec<String>, category_ids: Vec<String>) -> IpcResult<Vec<CleanResult>> {
-    if paths.len() > 2000 || category_ids.len() > 32 {
+pub fn clean_selected(
+    paths: Vec<String>,
+    category_ids: Vec<String>,
+) -> IpcResult<Vec<CleanResult>> {
+    if paths.len() > stacer_plus_shared::MAX_CLEAN_PATHS || category_ids.len() > 32 {
         return Err(crate::commands::error(
             "too_many_items",
             "Too many items selected for one cleaning operation.",
         ));
     }
-    let safe_paths: Vec<String> = paths
-        .into_iter()
-        .filter(|path| is_safe_clean_path(path))
-        .collect();
-    Ok(cleaner::SystemCleaner::clean_items(safe_paths, category_ids))
-}
-
-pub fn is_safe_clean_path(path: &str) -> bool {
-    let candidate = std::path::Path::new(path);
-    if path.contains("..") || !candidate.is_absolute() {
-        return false;
-    }
-    let Ok(canonical) = candidate.canonicalize() else {
-        return false;
-    };
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(cache) = dirs::cache_dir() {
-        roots.push(cache);
-    }
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".local/share/Trash"));
-        roots.push(home.join(".cargo/registry/cache"));
-        roots.push(home.join(".npm/_cacache"));
-    }
-    roots.push(std::path::PathBuf::from("/var/crash"));
-    roots.iter().any(|root| {
-        root.canonicalize()
-            .map(|root| canonical.starts_with(&root) && canonical != root)
-            .unwrap_or(false)
-    })
+    // Validate alongside removal so rejected and stale selections reach the result.
+    cleaner::SystemCleaner::clean_items(paths, category_ids)
+        .map_err(|message| crate::commands::error("unsafe_cache_root", message))
 }
 
 pub fn list_processes() -> IpcResult<Vec<ProcessItem>> {
-    Ok(processes::ProcessManager::list_processes())
+    let rows = processes::ProcessManager::list_processes();
+    if rows.is_empty() {
+        return Err(crate::commands::error(
+            "processes_failed",
+            "No processes could be read.",
+        ));
+    }
+    Ok(rows)
 }
 
 pub fn terminate_process(pid: u32, force: bool) -> IpcResult<()> {
@@ -78,7 +65,8 @@ pub fn terminate_process(pid: u32, force: bool) -> IpcResult<()> {
 }
 
 pub fn list_services() -> IpcResult<Vec<ServiceItem>> {
-    Ok(services::ServiceManager::list_services())
+    services::ServiceManager::list_services()
+        .map_err(|message| stacer_plus_shared::IpcError::new("services_unavailable", message))
 }
 
 fn is_valid_service_unit(unit: &str) -> bool {
@@ -95,12 +83,29 @@ fn is_valid_service_action(action: &str) -> bool {
     matches!(action, "start" | "stop" | "restart" | "enable" | "disable")
 }
 
-pub fn toggle_service(unit: String, action: String) -> IpcResult<String> {
+fn service_confirmation(unit: &str, action: &str) -> Option<(&'static str, String)> {
+    let (label, impact) = match action {
+        "stop" => ("Stop", "This stops the service now. You could lose network access or be signed out, and dependent apps may stop working."),
+        "restart" => ("Restart", "Restarting interrupts the service. Open connections may drop and dependent apps may lose unsaved work."),
+        "disable" => ("Disable", "This removes automatic startup links. The service keeps running now, but network access or login may fail after a restart."),
+        _ => return None,
+    };
+    Some((label, format!("{label} {unit}?\n\n{impact}")))
+}
+
+pub fn toggle_service(
+    unit: String,
+    action: String,
+    confirm: impl FnOnce(&str, &str) -> IpcResult<()>,
+) -> IpcResult<String> {
     if !is_valid_service_unit(&unit) || !is_valid_service_action(&action) {
         return Err(crate::commands::error(
             "invalid_unit",
             "Invalid service unit name or action.",
         ));
+    }
+    if let Some((label, message)) = service_confirmation(&unit, &action) {
+        confirm(label, &message)?;
     }
     services::ServiceManager::toggle_service(&unit, &action)
         .map_err(|message| stacer_plus_shared::IpcError::new("service_action_failed", message))
@@ -159,27 +164,19 @@ pub fn edit_startup_app(edit: stacer_plus_shared::StartupAppEdit) -> IpcResult<(
         .map_err(|message| stacer_plus_shared::IpcError::new("startup_edit_failed", message))
 }
 
-pub fn delete_startup_app(file_path: String) -> IpcResult<()> {
-    startup_apps::StartupAppManager::delete_app(&file_path)
+pub fn delete_startup_app(file_path: String, restore_default: bool) -> IpcResult<()> {
+    startup_apps::StartupAppManager::delete_app(&file_path, restore_default)
         .map_err(|message| stacer_plus_shared::IpcError::new("startup_delete_failed", message))
 }
 
 pub fn clean_ram() -> IpcResult<String> {
-    clean_ram_caches().map_err(|message| stacer_plus_shared::IpcError::new("ram_clean_failed", message))
+    clean_ram_caches()
+        .map_err(|message| stacer_plus_shared::IpcError::new("ram_clean_failed", message))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unsafe_clean_paths_are_rejected() {
-        assert!(!is_safe_clean_path("/"));
-        assert!(!is_safe_clean_path("/etc"));
-        assert!(!is_safe_clean_path("/home"));
-        assert!(!is_safe_clean_path("relative/path"));
-        assert!(!is_safe_clean_path("/tmp/../../etc"));
-    }
 
     #[test]
     fn invalid_pid_is_rejected() {
@@ -191,10 +188,33 @@ mod tests {
     }
 
     #[test]
+    fn disruptive_service_actions_require_impact_confirmation() {
+        for action in ["stop", "restart", "disable"] {
+            let (_, message) = service_confirmation("example.service", action).unwrap();
+            assert!(message.contains("example.service"));
+            let error = toggle_service("example.service".into(), action.into(), |_, _| {
+                Err(crate::commands::error("cancelled", "Cancelled"))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "cancelled");
+        }
+        for action in ["start", "enable"] {
+            assert!(service_confirmation("example.service", action).is_none());
+        }
+    }
+
+    #[test]
     fn invalid_service_actions_are_rejected() {
-        assert!(toggle_service("".to_string(), "start".to_string()).is_err());
-        assert!(toggle_service("foo bar".to_string(), "start".to_string()).is_err());
-        assert!(toggle_service("sshd.service".to_string(), "nuke".to_string()).is_err());
+        for (unit, action) in [
+            ("", "start"),
+            ("foo bar", "start"),
+            ("sshd.service", "nuke"),
+        ] {
+            assert!(
+                toggle_service(unit.into(), action.into(), |_, _| panic!("invalid action"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -4,20 +4,32 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to upload packages to (e.g. v1.2.2)'
+        description: 'Existing release tag to upload packages to (e.g. v1.2.5)'
         required: true
-        default: 'v1.2.2'
+        default: 'v1.2.5'
         type: string
+
+env:
+  TAG: ${{ inputs.tag }}
 
 jobs:
   build-linux-packages:
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-22.04
+    outputs:
+      tag_object: ${{ steps.version.outputs.tag_object }}
 
     steps:
-      - name: Checkout repository
+      - name: Validate tag format
+        shell: bash
+        run: '[[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+
+      - name: Checkout requested tag
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -29,6 +41,24 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      - name: Check tagged revision and package versions
+        id: version
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          echo "tag_object=$(git rev-parse "refs/tags/$TAG")" >> "$GITHUB_OUTPUT"
+          cargo metadata --locked --no-deps --format-version 1 | node -e '
+            const fs = require("node:fs");
+            const version = process.env.TAG.slice(1);
+            const packages = JSON.parse(fs.readFileSync(0, "utf8")).packages;
+            const lock = require("./package-lock.json");
+            for (const pkg of [...packages, require("./package.json"), lock, lock.packages[""], require("./src-tauri/tauri.conf.json")]) {
+              if (pkg.version !== version) throw Error(`Version mismatch: ${pkg.name || pkg.productName} ${pkg.version}`);
+            }'
+          grep -Fx "VERSION=\"${TAG#v}\"" install.sh
+          bash -n install.sh
+          sh -n src-tauri/scripts/rpm-postinstall.sh
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -50,15 +80,13 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
+            rpm \
             libfuse2 \
             desktop-file-utils \
             xdg-utils
 
       - name: Install Trunk v0.22.2
-        run: |
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin trunk
-          trunk --version
+        run: cargo install trunk --version '=0.22.2' --locked
 
       - name: Install frontend dependencies
         run: npm ci
@@ -68,16 +96,17 @@ jobs:
           gcc -O2 -Wall -Wextra -o src-tauri/scripts/stacer-plus-clean-ram src-tauri/scripts/stacer-plus-clean-ram.c
           strip src-tauri/scripts/stacer-plus-clean-ram
 
-      - name: Build .deb and .AppImage packages
+      - name: Test locked workspace
+        run: cargo test --workspace --locked
+
+      - name: Build .deb, .AppImage and .rpm packages
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          TRUNK_BUILD_LOCKED: 'true'
         run: |
-          npx tauri build --bundles deb,appimage
+          npx --no-install tauri build --ci --bundles deb,appimage,rpm -- --locked
 
       - name: Assemble portable tarball and checksums
-        env:
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           VER="${TAG#v}"
@@ -85,12 +114,24 @@ jobs:
           rm -rf "$OUT"
           mkdir -p "$OUT"
 
-          DEB_SRC="$(ls target/release/bundle/deb/*.deb | head -n 1)"
-          APPIMG_SRC="$(ls target/release/bundle/appimage/*.AppImage | head -n 1)"
+          shopt -s nullglob
+          deb=(target/release/bundle/deb/*.deb)
+          image=(target/release/bundle/appimage/*.AppImage)
+          rpm_files=(target/release/bundle/rpm/*.rpm)
+          (( ${#deb[@]} == 1 && ${#image[@]} == 1 && ${#rpm_files[@]} == 1 ))
+          DEB_SRC="${deb[0]}"
+          APPIMG_SRC="${image[0]}"
+          RPM_SRC="${rpm_files[0]}"
+          rpm -K "$RPM_SRC"
+          test "$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "$RPM_SRC")" = "stacer-plus $VER 1 x86_64"
+          test "$(dpkg-deb -f "$DEB_SRC" Version)" = "$VER"
+          [[ $(basename "$APPIMG_SRC") == *_"$VER"_*.AppImage ]]
           DEB_NAME="$(basename "$DEB_SRC" | tr ' ' '.')"
           APPIMG_NAME="$(basename "$APPIMG_SRC" | tr ' ' '.')"
+          RPM_NAME="Stacer.Plus-${VER}-1.x86_64.rpm"
           cp "$DEB_SRC" "$OUT/$DEB_NAME"
           cp "$APPIMG_SRC" "$OUT/$APPIMG_NAME"
+          cp "$RPM_SRC" "$OUT/$RPM_NAME"
           chmod +x "$OUT/$APPIMG_NAME"
 
           PORT_DIR="stacer-plus-${VER}-linux-x86_64"
@@ -99,7 +140,6 @@ jobs:
           cp target/release/stacer-plus "$PORT_DIR/stacer-plus"
           cp src-tauri/scripts/stacer-plus-clean-ram "$PORT_DIR/stacer-plus-clean-ram"
           cp src-tauri/scripts/com.spark.stacerplus.policy "$PORT_DIR/polkit/"
-          cp src-tauri/scripts/90-stacer-plus.rules "$PORT_DIR/polkit/"
           cp src-tauri/icons/32x32.png "$PORT_DIR/icons/32x32.png"
           cp src-tauri/icons/128x128.png "$PORT_DIR/icons/128x128.png"
           cp src-tauri/icons/128x128@2x.png "$PORT_DIR/icons/256x256.png"
@@ -118,17 +158,35 @@ jobs:
           tar -czf "$OUT/stacer-plus-${VER}-linux-x86_64.tar.gz" "$PORT_DIR"
           rm -rf "$PORT_DIR"
 
-          # Upload new packages first, then compute SHA256SUMS across all release assets.
-          gh release upload "$TAG" \
-            "$OUT/$DEB_NAME" \
-            "$OUT/$APPIMG_NAME" \
-            "$OUT/stacer-plus-${VER}-linux-x86_64.tar.gz" \
-            --clobber
+          cd "$OUT"
+          sha256sum -- "$DEB_NAME" "$APPIMG_NAME" "$RPM_NAME" "stacer-plus-${VER}-linux-x86_64.tar.gz" > SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
 
-          SUM_DIR="sum-check"
-          rm -rf "$SUM_DIR"
-          mkdir -p "$SUM_DIR"
-          gh release download "$TAG" --dir "$SUM_DIR" --clobber
-          rm -f "$SUM_DIR/SHA256SUMS.txt"
-          (cd "$SUM_DIR" && sha256sum * | sort -k2 > ../SHA256SUMS.txt && cat ../SHA256SUMS.txt)
-          gh release upload "$TAG" SHA256SUMS.txt --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: release-out/
+          if-no-files-found: error
+
+  publish:
+    needs: build-linux-packages
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: release-out
+
+      - name: Verify tag and upload without replacing existing assets
+        working-directory: release-out
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_OBJECT: ${{ needs.build-linux-packages.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          sha256sum --strict --check SHA256SUMS.txt
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          test -n "$TAG_OBJECT" && test "$current" = "$TAG_OBJECT" || exit 1
+          gh release upload "$TAG" ./*.deb ./*.AppImage ./*.rpm ./*.tar.gz SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"

@@ -1849,42 +1849,8 @@ pre {
 
 /* ---------- Updates ---------- */
 
-.update-summary {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
-}
-
-.summary-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 14px 16px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-}
-
-.summary-stat--security {
-  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
-}
-
-.summary-stat--security .summary-value {
-  color: var(--danger);
-}
-
-.summary-value {
-  font-family: var(--font-display);
-  font-size: 26px;
-  font-weight: 700;
-  color: var(--heading);
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-label {
-  font-size: 12.5px;
-  color: var(--muted);
+.update-group[hidden] {
+  display: none;
 }
 
 .update-groups {
@@ -1984,6 +1950,7 @@ pre {
 .update-summary {
   font-size: 12.5px;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .update-meta {
@@ -1996,6 +1963,9 @@ pre {
 
 .version-shift {
   display: inline-flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 5px;
   font-family: var(--font-mono);
@@ -4132,16 +4102,18 @@ kbd {
   flex: none;
 }
 
-.safety-badge--safe {
-  color: var(--ok);
-  background: var(--ok-soft);
-  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+.safety-badge--unknown, .badge--local {
+  color: var(--text);
+  background: var(--surface-3);
+  border-color: var(--border);
 }
 
-.safety-badge--caution {
-  color: var(--warn);
-  background: var(--warn-soft);
-  border-color: color-mix(in srgb, var(--warn) 30%, transparent);
+.removal-changes {
+  max-height: 10rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  padding-inline-start: 1.3rem;
 }
 
 .safety-badge--unsafe {

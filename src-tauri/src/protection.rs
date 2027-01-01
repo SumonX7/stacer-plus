@@ -7,26 +7,16 @@ const CORE_RPM_PACKAGES: &[&str] = &[
     "bash",
     "coreutils",
     "filesystem",
-    "rpm",
-    "libzypp",
-    "zypper",
     "openSUSE-release",
     "openSUSE-Tumbleweed-release",
     "patterns-base-minimal_base",
     "patterns-base-base",
     "patterns-gnome-GNOME",
-    "gnome-shell",
-    "gnome-session",
-    "gdm",
-    "mutter",
-    "xorg-x11-server-Xwayland",
     "polkit",
     "dbus-1",
     "NetworkManager",
     "sudo",
     "util-linux",
-    "pam",
-    "shadow",
     "snapd",
 ];
 
@@ -34,17 +24,64 @@ const CORE_SNAP_PACKAGES: &[&str] = &["snapd", "bare"];
 
 /// Returns the reason an RPM package is too important to uninstall from Stacer Plus.
 pub fn rpm_protection(name: &str) -> Option<&'static str> {
-    if name == "kernel-default" || name.starts_with("kernel-default-") {
-        return Some("Kernel packages are required to boot openSUSE Tumbleweed.");
+    if name == "gpg-pubkey" {
+        return Some("This is an RPM signing key record, not an application.");
+    }
+    if matches!(
+        name,
+        "kernel-default"
+            | "kernel-default-base"
+            | "kernel-default-extra"
+            | "kernel-default-optional"
+            | "kernel-longterm"
+            | "kernel-vanilla"
+            | "kernel-rt"
+            | "kernel-preempt"
+    ) {
+        return Some(
+            "Keep bootable kernel packages, including the running kernel and fallback versions.",
+        );
     }
     if name == "kernel-firmware" || name.starts_with("kernel-firmware-") {
         return Some("Kernel firmware is required for hardware to work correctly.");
     }
-    if name.starts_with("grub2") || name == "shim" {
-        return Some("The bootloader is required for the system to start.");
+    if matches!(
+        name,
+        "grub2"
+            | "grub2-common"
+            | "grub2-snapper-plugin"
+            | "grub2-i386-pc"
+            | "grub2-powerpc-ieee1275"
+            | "shim"
+            | "sdbootutil"
+            | "systemd-boot"
+            | "dracut"
+            | "kernel-install-tools"
+    ) || (name.starts_with("grub2-") && name.ends_with("-efi"))
+    {
+        return Some("This component prepares the boot image or starts the operating system.");
+    }
+    if matches!(name, "rpm" | "zypper" | "libzypp" | "rpm-config-SUSE") {
+        return Some("Required for RPM transactions and system updates.");
+    }
+    if matches!(
+        name,
+        "gdm"
+            | "gnome-session"
+            | "gnome-shell"
+            | "mutter"
+            | "pam"
+            | "shadow"
+            | "systemd-pam"
+            | "dbus-broker"
+            | "xorg-x11-server-Xwayland"
+    ) {
+        return Some("Required for login or for the desktop session to work correctly.");
     }
     if CORE_RPM_PACKAGES.contains(&name) {
-        return Some("This package is part of the core openSUSE Tumbleweed system or GNOME session.");
+        return Some(
+            "This package is part of the core openSUSE Tumbleweed system or GNOME session.",
+        );
     }
     None
 }
@@ -63,9 +100,7 @@ fn is_snap_runtime(name: &str) -> bool {
     }
     if let Some(rest) = name.strip_prefix("gnome-") {
         return rest.starts_with(|ch: char| ch.is_ascii_digit())
-            && rest
-                .chars()
-                .all(|ch| ch.is_ascii_digit() || ch == '-');
+            && rest.chars().all(|ch| ch.is_ascii_digit() || ch == '-');
     }
     false
 }
@@ -85,6 +120,7 @@ pub fn validate_package_name(source: PackageSource, name: &str) -> bool {
         return false;
     }
     match source {
+        PackageSource::Local => false,
         PackageSource::Rpm => {
             let mut chars = name.chars();
             match chars.next() {
@@ -100,10 +136,9 @@ pub fn validate_package_name(source: PackageSource, name: &str) -> bool {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
         }
-        PackageSource::Snap => {
-            name.chars()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-        }
+        PackageSource::Snap => name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
     }
 }
 
@@ -118,6 +153,28 @@ pub fn validate_installation(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_boot_role_without_blocking_similar_tools() {
+        for name in [
+            "systemd-boot",
+            "sdbootutil",
+            "shim",
+            "dracut",
+            "kernel-default-base",
+        ] {
+            assert!(rpm_protection(name).is_some(), "{name}");
+        }
+        for name in [
+            "kernel-default-devel",
+            "grub2-editor",
+            "grub2-theme-openSUSE",
+            "grub2foo",
+        ] {
+            assert!(rpm_protection(name).is_none(), "{name}");
+        }
+        assert_ne!(rpm_protection("gnome-session"), rpm_protection("zypper"));
+    }
 
     #[test]
     fn protects_system_critical_rpm_packages() {

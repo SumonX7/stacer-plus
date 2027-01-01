@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use tauri::{AppHandle, Manager, State};
-use tauri_plugin_dialog::DialogExt;
 use stacer_plus_shared::{
-    ActivityEntry, ExportResult, InstalledApp, InstalledPayload, IpcError, OperationLog,
-    OperationResult, Overview, RefreshRequest, RemoveRequest, SnapshotItem, SnapshotRequest,
-    UpdateRequest, UpdatesPayload,
+    ActivityEntry, CleanupRequest, ExportResult, InstalledApp, InstalledPayload, IpcError,
+    OperationLog, OperationResult, Overview, RefreshRequest, RemoveRequest, SnapshotItem,
+    SnapshotRequest, UpdateAction, UpdatePlan, UpdateRequest, UpdatesPayload,
 };
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::activity;
 use crate::operations::{self, OperationState};
@@ -44,13 +44,16 @@ pub async fn get_overview() -> Result<Overview, IpcError> {
 
 #[tauri::command]
 pub async fn list_installed() -> Result<InstalledPayload, IpcError> {
-    tauri::async_runtime::spawn_blocking(packages::collect_installed_cached)
+    tauri::async_runtime::spawn_blocking(packages::collect_installed)
         .await
         .map_err(join_error("Installed software could not be read."))
 }
 
 #[tauri::command]
-pub async fn list_largest() -> Result<Vec<InstalledApp>, IpcError> {
+pub async fn list_largest(force: Option<bool>) -> Result<Vec<InstalledApp>, IpcError> {
+    if force.unwrap_or(false) {
+        packages::invalidate_caches();
+    }
     tauri::async_runtime::spawn_blocking(packages::collect_largest_cached)
         .await
         .map_err(join_error("The largest packages could not be read."))
@@ -65,9 +68,30 @@ pub async fn get_app_icon(id: String) -> Result<Option<String>, IpcError> {
 
 #[tauri::command]
 pub async fn list_updates() -> Result<UpdatesPayload, IpcError> {
-    tauri::async_runtime::spawn_blocking(packages::collect_updates_cached)
+    tauri::async_runtime::spawn_blocking(packages::collect_updates)
         .await
         .map_err(join_error("Updates could not be listed."))
+}
+
+#[tauri::command]
+pub async fn preview_removal(
+    state: State<'_, OperationState>,
+    request: RemoveRequest,
+) -> Result<Vec<String>, IpcError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || operations::preview_removal(&state, &request))
+        .await
+        .map_err(join_error("The removal preview stopped unexpectedly."))?
+}
+
+#[tauri::command]
+pub fn cancel_removal(state: State<'_, OperationState>, operation_id: String) {
+    operations::removal::cancel(&state, &operation_id);
+}
+
+#[tauri::command]
+pub fn cancel_review(state: State<'_, OperationState>) {
+    state.cancel_review();
 }
 
 #[tauri::command]
@@ -96,6 +120,22 @@ pub async fn apply_updates(
         .map_err(join_error("The update task stopped unexpectedly."))?
 }
 
+// Keep the dedicated command on the same reviewed path as the Updates dialog.
+#[tauri::command]
+pub async fn apply_dist_upgrade(
+    app: AppHandle,
+    state: State<'_, OperationState>,
+    request: UpdateRequest,
+) -> Result<OperationResult, IpcError> {
+    if request.action != UpdateAction::DistUpgrade {
+        return Err(IpcError::new(
+            "review_required",
+            "Review the full distribution upgrade before continuing.",
+        ));
+    }
+    apply_updates(app, state, request).await
+}
+
 #[tauri::command]
 pub async fn refresh_repositories(
     app: AppHandle,
@@ -112,28 +152,42 @@ pub async fn refresh_repositories(
 }
 
 #[tauri::command]
-pub async fn apply_dist_upgrade(
-    app: AppHandle,
+pub async fn preview_updates(
     state: State<'_, OperationState>,
-    request: RefreshRequest,
-) -> Result<OperationResult, IpcError> {
+    action: UpdateAction,
+) -> Result<UpdatePlan, IpcError> {
     let state = state.inner().clone();
-    let dir = data_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || operations::dist_upgrade(&state, &dir, request))
-        .await
-        .map_err(join_error("The distribution upgrade stopped unexpectedly."))?
+    let token = state.review_token();
+    tauri::async_runtime::spawn_blocking(move || {
+        operations::updates::preview_updates(&state, action, token)
+    })
+    .await
+    .map_err(join_error("The update preview stopped unexpectedly."))?
+}
+
+#[tauri::command]
+pub async fn preview_flatpak_unused(
+    state: State<'_, OperationState>,
+) -> Result<UpdatePlan, IpcError> {
+    let state = state.inner().clone();
+    let token = state.review_token();
+    tauri::async_runtime::spawn_blocking(move || {
+        operations::unused::preview_flatpak_unused(&state, token)
+    })
+    .await
+    .map_err(join_error("Could not check unused runtimes."))?
 }
 
 #[tauri::command]
 pub async fn cleanup_flatpak_unused(
     app: AppHandle,
     state: State<'_, OperationState>,
-    request: RefreshRequest,
+    request: CleanupRequest,
 ) -> Result<OperationResult, IpcError> {
     let state = state.inner().clone();
     let dir = data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        operations::cleanup_flatpak_unused(&state, &dir, request)
+        operations::unused::cleanup_flatpak_unused(&state, &dir, request)
     })
     .await
     .map_err(join_error("The Flatpak cleanup stopped unexpectedly."))?
@@ -144,7 +198,6 @@ pub async fn list_snapshots() -> Result<Vec<SnapshotItem>, IpcError> {
     tauri::async_runtime::spawn_blocking(crate::stacer::snapshots::SnapshotManager::list)
         .await
         .map_err(join_error("Snapshot listing stopped unexpectedly."))?
-        .map_err(|message| IpcError::new("snapshots_unavailable", message))
 }
 
 #[tauri::command]
@@ -155,9 +208,11 @@ pub async fn rollback_snapshot(
 ) -> Result<OperationResult, IpcError> {
     let state = state.inner().clone();
     let dir = data_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || operations::rollback_snapshot(&state, &dir, request))
-        .await
-        .map_err(join_error("The snapshot rollback stopped unexpectedly."))?
+    tauri::async_runtime::spawn_blocking(move || {
+        operations::rollback_snapshot(&state, &dir, request)
+    })
+    .await
+    .map_err(join_error("The snapshot rollback stopped unexpectedly."))?
 }
 
 #[tauri::command]
@@ -170,7 +225,7 @@ pub async fn list_activity(app: AppHandle) -> Result<Vec<ActivityEntry>, IpcErro
     let dir = data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || activity::load_from(&dir))
         .await
-        .map_err(join_error("Activity history could not be read."))
+        .map_err(join_error("Activity history could not be read."))?
 }
 
 #[tauri::command]
@@ -225,8 +280,11 @@ pub async fn export_inventory(
     tauri::async_runtime::spawn_blocking(move || -> Result<Option<ExportResult>, IpcError> {
         let (items, csv) = operations::installed_for_export();
         std::fs::write(&path, csv).map_err(|error| {
-            IpcError::new("export_failed", "Stacer Plus could not write the export file.")
-                .with_detail(error.to_string())
+            IpcError::new(
+                "export_failed",
+                "Stacer Plus could not write the export file.",
+            )
+            .with_detail(error.to_string())
         })?;
         Ok(Some(ExportResult {
             path: path.to_string_lossy().to_string(),
@@ -264,17 +322,44 @@ pub async fn scan_cleaner() -> Result<Vec<stacer_plus_shared::CleanCategoryScan>
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn clean_selected(
+    state: State<'_, OperationState>,
     paths: Vec<String>,
     category_ids: Vec<String>,
 ) -> Result<Vec<stacer_plus_shared::CleanResult>, IpcError> {
+    let _busy = state.begin("clean-selected")?;
     tauri::async_runtime::spawn_blocking(move || crate::stacer::clean_selected(paths, category_ids))
         .await
         .map_err(join_error("The cleaner stopped unexpectedly."))?
 }
 
+// Only called on a blocking worker, before any system change or authorization request.
+fn confirm_change(app: &AppHandle, label: &str, message: &str) -> IpcResult<()> {
+    let accepted = app
+        .dialog()
+        .message(message)
+        .title("Stacer Plus")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            label.into(),
+            "Cancel".into(),
+        ))
+        .blocking_show();
+    if !accepted {
+        return Err(error("cancelled", "Cancelled. Nothing was changed."));
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn clean_ram() -> Result<String, IpcError> {
-    tauri::async_runtime::spawn_blocking(crate::stacer::clean_ram)
+pub async fn clean_ram(
+    app: AppHandle,
+    state: State<'_, OperationState>,
+) -> Result<String, IpcError> {
+    let _busy = state.begin("clean-ram")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_change(&app, "Clean RAM", "Clear system file caches?\n\nLinux will flush pending writes and drop reclaimable caches for all users. Apps stay open but may slow down as files are read again. This may require administrator permission.")?;
+        crate::stacer::clean_ram()
+    })
         .await
         .map_err(join_error("The RAM clean task stopped unexpectedly."))?
 }
@@ -287,7 +372,12 @@ pub async fn get_processes() -> Result<Vec<stacer_plus_shared::ProcessItem>, Ipc
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn kill_process(pid: u32, force: bool) -> Result<(), IpcError> {
+pub async fn kill_process(
+    state: State<'_, OperationState>,
+    pid: u32,
+    force: bool,
+) -> Result<(), IpcError> {
+    let _busy = state.begin("kill-process")?;
     tauri::async_runtime::spawn_blocking(move || crate::stacer::terminate_process(pid, force))
         .await
         .map_err(join_error("The process signal task stopped unexpectedly."))?
@@ -301,10 +391,20 @@ pub async fn get_services() -> Result<Vec<stacer_plus_shared::ServiceItem>, IpcE
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn toggle_service(unit: String, action: String) -> Result<String, IpcError> {
-    tauri::async_runtime::spawn_blocking(move || crate::stacer::toggle_service(unit, action))
-        .await
-        .map_err(join_error("The service action stopped unexpectedly."))?
+pub async fn toggle_service(
+    app: AppHandle,
+    state: State<'_, OperationState>,
+    unit: String,
+    action: String,
+) -> Result<String, IpcError> {
+    let _busy = state.begin("toggle-service")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::stacer::toggle_service(unit, action, |label, message| {
+            confirm_change(&app, label, message)
+        })
+    })
+    .await
+    .map_err(join_error("The service action stopped unexpectedly."))?
 }
 
 #[tauri::command]
@@ -315,7 +415,12 @@ pub async fn get_startup_apps() -> Result<Vec<stacer_plus_shared::StartupAppItem
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn toggle_startup_app(file_path: String, enable: bool) -> Result<(), IpcError> {
+pub async fn toggle_startup_app(
+    state: State<'_, OperationState>,
+    file_path: String,
+    enable: bool,
+) -> Result<(), IpcError> {
+    let _busy = state.begin("toggle-startup")?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::stacer::toggle_startup_app(file_path, enable)
     })
@@ -325,11 +430,13 @@ pub async fn toggle_startup_app(file_path: String, enable: bool) -> Result<(), I
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn add_startup_app(
+    state: State<'_, OperationState>,
     name: String,
     exec: String,
     comment: String,
     delay_seconds: Option<u32>,
 ) -> Result<(), IpcError> {
+    let _busy = state.begin("add-startup")?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::stacer::add_startup_app(name, exec, comment, delay_seconds.unwrap_or(0).min(3600))
     })
@@ -339,16 +446,25 @@ pub async fn add_startup_app(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn edit_startup_app(
+    state: State<'_, OperationState>,
     edit: stacer_plus_shared::StartupAppEdit,
 ) -> Result<(), IpcError> {
+    let _busy = state.begin("edit-startup")?;
     tauri::async_runtime::spawn_blocking(move || crate::stacer::edit_startup_app(edit))
         .await
         .map_err(join_error("The startup app task stopped unexpectedly."))?
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn delete_startup_app(file_path: String) -> Result<(), IpcError> {
-    tauri::async_runtime::spawn_blocking(move || crate::stacer::delete_startup_app(file_path))
-        .await
-        .map_err(join_error("The startup app task stopped unexpectedly."))?
+pub async fn delete_startup_app(
+    state: State<'_, OperationState>,
+    file_path: String,
+    restore_default: bool,
+) -> Result<(), IpcError> {
+    let _busy = state.begin("delete-startup")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::stacer::delete_startup_app(file_path, restore_default)
+    })
+    .await
+    .map_err(join_error("The startup app task stopped unexpectedly."))?
 }

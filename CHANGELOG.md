@@ -2,6 +2,53 @@
 
 All notable changes to Stacer Plus are documented in this file.
 
+## [1.2.5] - 2026-12-31
+
+- Split Installed into System, RPM, Flatpak and Local tabs, plus Snap when available. Each record counts once. Added per-tab filters, keyboard navigation and separate views for runtimes, broken launchers and leftovers.
+- Added verified, review-first handling for local AppImages, the Zed bundle and the broken ML AI Code launcher. Ownership, exact paths, launcher contents and shared-file use are checked again before moving only approved files to Trash. `/opt/ZCode`, profiles, projects and settings are preserved.
+- Added separate RPM workers for removal and updates, with cancellation, a three-minute confirmation timeout and a fresh Zypper simulation. The UI explains why boot, login, package management and signing key records are protected and shows the full update count even when search hides results.
+- Added cached RPM download sizes, decimal MB totals, progress reporting, incomplete-source safeguards, a separate Slowroll distribution-upgrade review and post-operation status messages. Each review rechecks the selected source.
+- Added a read-only scan for unused Flatpak runtimes in both user and system installations. Cleanup requires confirmation and a matching second scan, then removes only the reviewed references from their original installations.
+- Corrected live telemetry and dashboard accounting for physical and logical CPUs, process leaders, disk free-space semantics, interface resets and layered network devices. Added estimated installation date and OS age fields with stale-sample handling.
+- Packaged the Clean RAM helper as a regular executable with an `auth_admin` polkit action. Removed the automatic authorization rule and prevented retries after cancellation.
+- Blocked unsafe cache roots and unsuitable rollback targets, split large cleanups into batches and preserved unreadable activity history. Startup Apps distinguishes overrides from user entries. Services reports errors and asks for confirmation before disruptive changes.
+- Added opt-in mirror probes for supported Slowroll and Packman endpoints with freshness checks, review, reversible Packman changes and preservation of service-managed openSUSE repositories.
+- Fixed narrow-window Installed filter clipping and refreshed the release build with the final WebAssembly bundle.
+- Set the minimum Rust version to 1.94 for the locked Linux dependencies. The release workflow checks out the requested tag, validates versions, runs locked tests and builds, and checks package metadata and checksums before uploading without overwriting existing assets.
+- Updated `install.sh` to require an independently trusted `STACER_PLUS_SHA256`, verify RPM digests and identity, and support `--verify-only`. Downloads use the versioned release URL. Removed the unsigned-install bypass and automatic portable fallback.
+
+### Verification
+
+- `cargo test --workspace --locked --offline --quiet`: 175 passed (142 backend, 3 shared, 30 UI), 0 failed. Both optional read-only checks passed separately with `cargo test -p stacer-plus --lib --locked --offline -- --ignored --nocapture`.
+- `rpm -Kv` verified the header and payload digests of the unsigned x86_64 RPM. WebKitGTK checks used simulated IPC. Live installations, package changes, repository edits and rollbacks were excluded from testing.
+
+## [1.2.4] - 2026-12-27
+
+- Show desktop apps and launchers first in Installed. Parse simple `env KEY=value` prefixes and quoted paths without running them. Identify missing local executables in a separate read-only **Launcher only** view, outside the installed desktop app count.
+- Resolve additional icon sizes, active GNOME themes, bundled application icons and Flatpak icons. Use launcher logos in Updates even before Installed has been opened. Use a package symbol for software without an app icon.
+- Use one polkit authorization per RPM removal. The headless worker handles preview, dependency option changes, final recheck and removal for one exact target. Cancellation, disconnection, inactivity or a changed plan stop the flow. A system RPM installation is required for this operation.
+- Search updates and filter by source. Show the local check time, incomplete scans, more informative Zypper errors, installed and available versions, architecture and full source-wide action counts. Do not report zero security updates when metadata lacks security information.
+
+## [1.2.3] - 2026-12-27
+
+### Installed software
+- Open Installed on **All packages**. Filter desktop apps independently from explicit and automatic RPM install reasons. Dashboard cards open their corresponding views.
+- Match Zypper `i+` and `i` rows by name, normalized edition and architecture. Combine matching repositories; do not treat them as proof of the original source. Keep a read-only RPM inventory without Zypper.
+- Discover nested XDG launchers, respect user overrides, desktop eligibility and hidden entries, and search alternate launcher names. Flag missing RPM launchers. Detect local native binaries and AppImages from direct launchers without counting script shortcuts as apps.
+- Use scoped Flatpak refs and versioned RPM IDs. Clear stale selections when filtering. Export the additional metadata to CSV.
+- Use `--system` and `--user` consistently for Flatpak inventory, version lookup, removal and updates. Include runtimes and extensions as read-only records.
+
+### Removal and updates
+- Stop inferring uninstall safety from GUI launchers. Show the exact removal target and require a Zypper dry run before RPM removal. Check the plan again at confirmation and block changed plans or protected removals.
+- Parse nested and legacy Zypper update lists without including blocked patches. Distinguish incomplete scans from empty lists and pass license options after the update or distribution-upgrade subcommand.
+- Reload inventory, updates and snapshots after package operations and on global refresh. Manual scans bypass stale results. Clarify source-wide updates and propagate failed Flatpak cleanup outcomes.
+
+### System tools and distribution
+- Preserve developer cache roots and report skipped items. Trash is opt-in, with metadata cleanup after successful removal. Journal savings are estimates accounting for retention.
+- Merge loaded services with installed unit files, preserve systemd states and restrict controls accordingly. Load process arguments, honor XDG autostart precedence and use recent packets to determine network activity.
+- Protect running optimizer actions from premature window close. Describe Activity's actual history and output limits.
+- Verify the installed binary before creating launchers or reporting success. Find workspace build outputs and include RPM artifacts in the release workflow.
+
 ## [1.2.2] - 2026-12-20
 
 ### Architecture

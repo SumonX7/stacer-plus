@@ -11,8 +11,8 @@ use crate::state::{AppState, Load, ToastTone};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ServiceFilter {
     All,
-    Running,
-    Stopped,
+    Active,
+    Other,
 }
 
 #[derive(Serialize)]
@@ -39,12 +39,13 @@ pub fn ServicesScreen(state: AppState) -> impl IntoView {
                 let running = service.active == "active";
                 match current {
                     ServiceFilter::All => {}
-                    ServiceFilter::Running if !running => return false,
-                    ServiceFilter::Stopped if running => return false,
+                    ServiceFilter::Active if !running => return false,
+                    ServiceFilter::Other if running => return false,
                     _ => {}
                 }
                 query.is_empty()
                     || service.unit.to_lowercase().contains(&query)
+                    || service.unit_file_state.contains(&query)
                     || service.description.to_lowercase().contains(&query)
             })
             .collect::<Vec<ServiceItem>>()
@@ -75,6 +76,9 @@ pub fn ServicesScreen(state: AppState) -> impl IntoView {
                     state.toast(message, ToastTone::Success);
                     state.reload_services();
                 }
+                Err(error) if error.code == "cancelled" => {
+                    state.toast(error.message, ToastTone::Info)
+                }
                 Err(error) => state.toast(error.message, ToastTone::Error),
             }
         });
@@ -84,7 +88,7 @@ pub fn ServicesScreen(state: AppState) -> impl IntoView {
         <div class="screen">
             <PageHead
                 title="Services"
-                subtitle="Start, stop, enable or disable systemd services. Changing system units asks for administrator permission."
+                subtitle="Stop, restart and disable actions require confirmation. Changing system services may require administrator permission."
             >
                 <button
                     type="button"
@@ -123,20 +127,24 @@ pub fn ServicesScreen(state: AppState) -> impl IntoView {
                     <button
                         type="button"
                         class="segmented-btn"
-                        class:is-active=move || filter.get() == ServiceFilter::Running
-                        aria-pressed=move || (filter.get() == ServiceFilter::Running).to_string()
-                        on:click=move |_| filter.set(ServiceFilter::Running)
+                        class:is-active=move || filter.get() == ServiceFilter::Active
+                        aria-pressed=move || (filter.get() == ServiceFilter::Active).to_string()
+                        on:click=move |_| filter.set(ServiceFilter::Active)
                     >
-                        {move || format!("Running ({})", counts.get().1)}
+                        {move || if matches!(state.services.get(), Load::Ready(_)) {
+                            format!("Active ({})", counts.get().1)
+                        } else { "Active".to_string() }}
                     </button>
                     <button
                         type="button"
                         class="segmented-btn"
-                        class:is-active=move || filter.get() == ServiceFilter::Stopped
-                        aria-pressed=move || (filter.get() == ServiceFilter::Stopped).to_string()
-                        on:click=move |_| filter.set(ServiceFilter::Stopped)
+                        class:is-active=move || filter.get() == ServiceFilter::Other
+                        aria-pressed=move || (filter.get() == ServiceFilter::Other).to_string()
+                        on:click=move |_| filter.set(ServiceFilter::Other)
                     >
-                        {move || format!("Stopped ({})", counts.get().0.saturating_sub(counts.get().1))}
+                        {move || if matches!(state.services.get(), Load::Ready(_)) {
+                            format!("Other states ({})", counts.get().0.saturating_sub(counts.get().1))
+                        } else { "Other states".to_string() }}
                     </button>
                     </div>
                 </div>
@@ -178,6 +186,71 @@ pub fn ServicesScreen(state: AppState) -> impl IntoView {
     }
 }
 
+fn service_actions(service: &ServiceItem) -> Vec<(&'static str, &'static str)> {
+    let mut actions = Vec::new();
+    let state = service.unit_file_state.as_str();
+    if service.unit.ends_with("@.service") || state == "alias" {
+        return actions;
+    }
+    let active = matches!(service.active.as_str(), "active" | "reloading");
+    if active {
+        actions.push(("stop", "Stop"));
+    }
+    if !matches!(service.load.as_str(), "loaded" | "not-loaded")
+        || matches!(state, "masked" | "masked-runtime" | "bad")
+    {
+        return actions;
+    }
+    if active {
+        actions.push(("restart", "Restart"));
+    } else if matches!(service.active.as_str(), "inactive" | "failed") {
+        actions.push(("start", "Start"));
+    }
+    match state {
+        "enabled" | "enabled-runtime" => actions.push(("disable", "Disable")),
+        "disabled" => actions.push(("enable", "Enable")),
+        _ => {}
+    }
+    actions
+}
+
+#[test]
+fn actions_respect_both_runtime_and_unit_file_states() {
+    let mut service = ServiceItem {
+        unit: "demo.service".into(),
+        load: "not-loaded".into(),
+        active: "inactive".into(),
+        sub: String::new(),
+        description: String::new(),
+        is_enabled: false,
+        unit_file_state: "disabled".into(),
+    };
+    let commands = |item: &ServiceItem| {
+        service_actions(item)
+            .into_iter()
+            .map(|(cmd, _)| cmd)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(commands(&service), ["start", "enable"]);
+    for state in ["static", "generated", "indirect", "unknown"] {
+        service.unit_file_state = state.into();
+        assert_eq!(commands(&service), ["start"]);
+    }
+    for state in ["masked", "masked-runtime", "alias", "bad"] {
+        service.unit_file_state = state.into();
+        assert!(commands(&service).is_empty());
+    }
+    service.load = "loaded".into();
+    service.active = "active".into();
+    service.unit_file_state = "masked".into();
+    assert_eq!(commands(&service), ["stop"]);
+    service.unit_file_state = "enabled-runtime".into();
+    service.is_enabled = true;
+    assert_eq!(commands(&service), ["stop", "restart", "disable"]);
+    service.unit = "demo@.service".into();
+    assert!(commands(&service).is_empty());
+}
+
 fn service_row(
     service: ServiceItem,
     busy: RwSignal<Option<String>>,
@@ -197,29 +270,41 @@ fn service_row(
     } else {
         "badge badge--muted"
     };
-    let unit_start = unit.clone();
-    let unit_stop = unit.clone();
-    let unit_restart = unit.clone();
-    let unit_enable = unit.clone();
-    let unit_disable = unit.clone();
+    let actions = service_actions(&service);
+    let file_tone = match service.unit_file_state.as_str() {
+        "masked" | "masked-runtime" | "bad" => "badge badge--warn",
+        "enabled" | "enabled-runtime" => "badge badge--info",
+        _ => "badge badge--muted",
+    };
+    let detail = if unit.ends_with("@.service") {
+        "Service template".to_string()
+    } else if service.unit_file_state == "alias" {
+        "Service alias".to_string()
+    } else if service.load == "not-loaded" {
+        "Not loaded".to_string()
+    } else if service.sub.is_empty() {
+        "Runtime state unavailable".to_string()
+    } else {
+        format!("{} · {}", service.load, service.sub)
+    };
     view! {
         <article class="card-list-item service-item">
             <div class="service-main">
                 <div class="service-head">
                     <h3 class="mono-text">{service.unit.clone()}</h3>
-                    <span class=state_tone>{service.active.clone()}</span>
-                    {if service.is_enabled {
-                        view! { <span class="badge badge--info">"Enabled"</span> }.into_any()
-                    } else {
-                        view! { <span class="badge badge--muted">"Disabled"</span> }.into_any()
-                    }}
+                    {(service.active != "unknown").then(|| view! {
+                        <span class=state_tone title="Runtime state">{service.active}</span>
+                    })}
+                    <span class=file_tone title="Unit file state">
+                        {if service.unit_file_state.is_empty() { "unknown".to_string() } else { service.unit_file_state }}
+                    </span>
                 </div>
                 {if !service.description.is_empty() {
                     view! { <p class="service-desc">{service.description.clone()}</p> }.into_any()
                 } else {
                     ().into_any()
                 }}
-                <p class="service-sub">{format!("{} · {}", service.load, service.sub)}</p>
+                <p class="service-sub">{detail}</p>
             </div>
             <div class="service-actions">
                 {move || if is_busy.get() {
@@ -227,60 +312,19 @@ fn service_row(
                 } else {
                     ().into_any()
                 }}
-                {if running {
+                {actions.into_iter().map(|(action, label)| {
+                    let unit = unit.clone();
                     view! {
                         <button
                             type="button"
                             class="btn btn--ghost btn--sm"
-                            disabled=move || is_busy.get()
-                            on:click=move |_| perform(unit_stop.clone(), "stop")
+                            disabled=move || busy.get().is_some()
+                            on:click=move |_| perform(unit.clone(), action)
                         >
-                            "Stop"
+                            {label}
                         </button>
-                        <button
-                            type="button"
-                            class="btn btn--ghost btn--sm"
-                            disabled=move || is_busy.get()
-                            on:click=move |_| perform(unit_restart.clone(), "restart")
-                        >
-                            "Restart"
-                        </button>
-                    }.into_any()
-                } else {
-                    view! {
-                        <button
-                            type="button"
-                            class="btn btn--ghost btn--sm"
-                            disabled=move || is_busy.get()
-                            on:click=move |_| perform(unit_start.clone(), "start")
-                        >
-                            "Start"
-                        </button>
-                    }.into_any()
-                }}
-                {if service.is_enabled {
-                    view! {
-                        <button
-                            type="button"
-                            class="btn btn--ghost btn--sm"
-                            disabled=move || is_busy.get()
-                            on:click=move |_| perform(unit_disable.clone(), "disable")
-                        >
-                            "Disable"
-                        </button>
-                    }.into_any()
-                } else {
-                    view! {
-                        <button
-                            type="button"
-                            class="btn btn--ghost btn--sm"
-                            disabled=move || is_busy.get()
-                            on:click=move |_| perform(unit_enable.clone(), "enable")
-                        >
-                            "Enable"
-                        </button>
-                    }.into_any()
-                }}
+                    }
+                }).collect::<Vec<_>>()}
             </div>
         </article>
     }

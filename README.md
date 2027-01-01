@@ -28,25 +28,41 @@ Stacer Plus combines the Stacer Plus optimizer tools with the App Manager featur
 
 ## What it does
 
-- **Dashboard** — openSUSE release, kernel, GNOME version, CPU, memory, swap, root disk usage, largest installed packages and the status of each package source.
+- **Dashboard** — openSUSE release, installation date and OS age, kernel, GNOME version, CPU, memory, swap, root disk usage, largest installed packages and the status of each package source. Estimates and stale readings are labelled.
 - **System Cleaner** — scans browser caches, package caches, trash, thumbnails and logs, and removes only the categories you tick after a confirmation step. Also offers Clean RAM.
 - **Startup Apps** — lists XDG autostart entries, lets you enable, disable, add or remove them.
 - **Services** — lists systemd units with their state, and starts, stops, restarts, enables or disables them.
 - **Processes** — lists running processes with CPU, memory, status and uptime; search, sort, and end or force-kill a process after confirming.
 - **Resources** — live CPU (overall and per core), memory, swap, disk and network usage, refreshed every two seconds.
-- **Installed** — apps and system packages from RPM, Flatpak and Snap. Search, filter by source, sort, inspect details, export to CSV, and uninstall apps. Protected system packages are flagged and cannot be removed.
-- **Updates** — pending updates grouped by source, with security updates marked. Refresh, select, and install updates.
-- **Activity** — history of every operation with its exit status, duration and full command output.
+- **Installed** — each record appears in one tab: System, RPM, Flatpak, Local, or Snap when available. System records retain their RPM source. The user-installed filter includes packages marked explicit by the OS installer. Flatpak and Local open on apps; use the view selector for runtimes, broken launchers or leftovers.
+- **Updates** — **Check again** uses local RPM metadata; **Refresh metadata** retrieves repository lists. Search filters the display. The review covers the entire selected source, including hidden results. Full distribution upgrades and unused Flatpak runtime cleanup have separate reviews.
+- **Find fastest mirror** — compare supported Slowroll OSS and Packman mirrors on request. Service-managed OSS stays unchanged. Review a Packman URL change or restore the saved URL after a successful check.
+- **Activity** — the latest 100 package and snapshot operations with status, duration and up to 400 log lines each.
 - **Shortcuts / About** — keyboard shortcuts and version information.
 
 ## Safety model
 
-- Every install, update or removal first shows the exact command Stacer Plus will run.
-- Cleaning asks for confirmation and shows how many files and how much space will be removed.
+- An incomplete source check blocks updates for that source. Updates and unused runtime cleanup require confirmation and a fresh check. A changed plan requires a new review. Flatpak cleanup uses `libflatpak.so.0` to inspect both user and system installations. Only the reviewed runtime references can be removed from their respective installations.
+- Use the system-installed RPM for RPM removal and updates. A polkit request starts a worker in `/usr/bin/stacer-plus` for the selected operation. It runs a Zypper dry run, waits up to three minutes for confirmation and rechecks the plan. Removal also stops on protected dependencies. No password is stored.
+- Local removal is limited to verified AppImages in `~/Applications`, the supported Zed bundle and the broken ML AI Code launcher. Review the exact paths before moving them to Trash. The review expires after three minutes. There is no permanent deletion fallback. `/opt/ZCode`, profiles, settings and projects are excluded.
+- Packman mirror reviews expire after five minutes. If the live configuration conflicts with the saved backup, Stacer Plus stops and leaves both files in place.
+- Cleaning asks for confirmation and reports estimated savings. Trash is opt-in.
 - Only one operation runs at a time; the window cannot close while one is running.
 - System-critical packages (kernel, systemd, glibc, zypper, GNOME shell, …) are protected from removal.
 - Commands are executed directly with argument lists, never through a shell string, and package names are validated before use.
 - Privileged steps go through the system's own openSUSE authorisation prompt (polkit / zypper), not a stored password.
+
+## Verify the 1.2.5 RPM
+
+Obtain the expected RPM SHA-256 from a trusted, independent source and set `STACER_PLUS_SHA256` to that 64-digit hexadecimal value. From the source directory, verify a local package without installing it:
+
+```sh
+./install.sh --verify-only ../Stacer.Plus-1.2.5-1.x86_64.rpm
+```
+
+The script checks the SHA-256, RPM digests, package name, version, release and architecture. Omitting the file path requests the `v1.2.5` GitHub release asset. Omitting `--verify-only` requests installation through Zypper or DNF after verification. A failed check or installation stops the script.
+
+The local 1.2.5 RPM is unsigned. A checksum supplied alongside a package can detect file damage but cannot authenticate the publisher. Keep package manager signature checks enabled; they may reject this RPM.
 
 ## Project layout
 
@@ -54,16 +70,16 @@ Stacer Plus combines the Stacer Plus optimizer tools with the App Manager featur
 | --- | --- |
 | `src-tauri/` | Tauri 2 backend: commands, package-source adapters (zypper, flatpak, snap), operations, protection rules, system info, activity log, and `stacer/` optimizer modules (metrics, cleaner, processes, services, startup apps) |
 | `shared/` | Types and IPC contracts shared between backend and UI |
-| `ui/` | Leptos UI compiled to WebAssembly; `ui/styles/app.css` is the stylesheet, `ui/index.template.html` is the Trunk page template |
+| `ui/` | Leptos UI compiled to WebAssembly; styles are in `ui/styles/`, and `ui/index.template.html` is the Trunk page template |
 | `web/` | Built web assets embedded into the Tauri binary and served by the preview |
 
 ## Build and run
 
-Requirements on openSUSE Tumbleweed:
+The locked Linux dependencies require Rust 1.94 or newer. The web build also requires the `wasm32-unknown-unknown` target. On openSUSE Tumbleweed:
 
 ```sh
 sudo zypper install rust cargo nodejs npm trunk webkit2gtk3-devel gtk3-devel librsvg-devel patchelf rpm-build
-npm install
+npm ci
 ```
 
 Development (hot-reloading UI in the browser on port 3000):
@@ -91,9 +107,9 @@ Packages are written to `target/release/bundle/`.
 ## Tests
 
 ```sh
-cargo test -p stacer-plus-shared
-cargo test -p stacer-plus          # backend unit tests (parsers, protection, operations, cleaner, metrics)
-cargo test -p stacer-plus-ui       # UI formatting and monogram tests
+cargo test --workspace --locked
+# Optional read-only checks of the local RPM cache and Flatpak installations:
+cargo test -p stacer-plus --lib --locked -- --ignored --nocapture
 ```
 
 ## Notes

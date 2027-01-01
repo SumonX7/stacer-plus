@@ -45,6 +45,7 @@ pub fn AppIcon(
     id: String,
     #[prop(into)] label: String,
     #[prop(optional)] large: bool,
+    #[prop(optional)] package_fallback: bool,
 ) -> impl IntoView {
     let data = RwSignal::new(None::<String>);
     let request_id = id.clone();
@@ -55,7 +56,7 @@ pub fn AppIcon(
         )
         .await
         {
-            data.set(Some(uri));
+            let _ = data.try_set(Some(uri));
         }
     });
     let tile_class = if large {
@@ -83,8 +84,10 @@ pub fn AppIcon(
                         height=pixels
                         loading="lazy"
                         decoding="async"
+                        on:error=move |_| { let _ = data.try_set(None); }
                     />
                 }.into_any(),
+                None if package_fallback => view! { <Icon name="package" size=19 /> }.into_any(),
                 None => view! { <span class="app-icon-fallback">{fallback.clone()}</span> }.into_any(),
             }}
         </span>
@@ -117,6 +120,7 @@ pub fn SourceStatusList(statuses: Vec<SourceStatus>) -> impl IntoView {
                     PackageSource::Rpm => "rpm zypper",
                     PackageSource::Flatpak => "flatpak",
                     PackageSource::Snap => "snapd",
+                    PackageSource::Local => "Local files",
                 };
                 let detail = status.detail.clone().unwrap_or_else(|| {
                     if status.available {

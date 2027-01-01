@@ -58,15 +58,60 @@ fn AppShell(state: AppState) -> impl IntoView {
 #[component]
 fn Sidebar(state: AppState) -> impl IntoView {
     let items = [
-        (Route::Dashboard, "gauge", "Dashboard", "System pulse and health"),
-        (Route::Cleaner, "spark", "System Cleaner", "Caches, trash and RAM"),
-        (Route::Startup, "rocket", "Startup Apps", "Programs that run at login"),
-        (Route::Services, "settings", "Services", "Start, stop and enable units"),
-        (Route::Processes, "activity", "Processes", "Running programs and resource use"),
-        (Route::Resources, "cpu", "Resources", "Live CPU, memory, disk and network"),
-        (Route::Installed, "package", "Installed", "Apps and packages"),
-        (Route::Updates, "download", "Updates", "Pending updates"),
-        (Route::Snapshots, "history", "Snapshots", "Roll back with Snapper"),
+        (
+            Route::Dashboard,
+            "gauge",
+            "Dashboard",
+            "System pulse and health",
+        ),
+        (
+            Route::Cleaner,
+            "spark",
+            "System Cleaner",
+            "Caches, trash and RAM",
+        ),
+        (
+            Route::Startup,
+            "rocket",
+            "Startup Apps",
+            "Programs that run at login",
+        ),
+        (
+            Route::Services,
+            "settings",
+            "Services",
+            "Start, stop and enable units",
+        ),
+        (
+            Route::Processes,
+            "activity",
+            "Processes",
+            "Running programs and resource use",
+        ),
+        (
+            Route::Resources,
+            "cpu",
+            "Resources",
+            "Live CPU, memory, disk and network",
+        ),
+        (
+            Route::Installed,
+            "package",
+            "Installed",
+            "Apps and packages",
+        ),
+        (
+            Route::Updates,
+            "download",
+            "Updates",
+            "Packages and mirrors",
+        ),
+        (
+            Route::Snapshots,
+            "history",
+            "Snapshots",
+            "Roll back with Snapper",
+        ),
         (Route::Activity, "history", "Activity", "Recent operations"),
     ];
     view! {
@@ -267,10 +312,8 @@ fn install_keyboard(state: AppState) {
     });
 
     if let Some(window) = web_sys::window() {
-        let _ = window.add_event_listener_with_callback(
-            "keydown",
-            handler.as_ref().unchecked_ref(),
-        );
+        let _ =
+            window.add_event_listener_with_callback("keydown", handler.as_ref().unchecked_ref());
     }
     handler.forget();
 }

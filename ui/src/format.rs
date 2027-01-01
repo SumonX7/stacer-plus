@@ -4,7 +4,7 @@ pub fn format_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return "0 B".to_string();
     }
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
     let mut unit = 0usize;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -17,6 +17,33 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{value:.0} {}", UNITS[unit])
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn download_mb(bytes: u64) -> String {
+    if (1..10_000).contains(&bytes) {
+        "<0.01 MB".into()
+    } else {
+        format!("{:.2} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
+pub fn download_total(sizes: impl IntoIterator<Item = Option<u64>>) -> String {
+    let mut bytes = 0u64;
+    let mut unknown = 0;
+    let mut known = false;
+    for size in sizes {
+        if let Some(size) = size {
+            known = true;
+            bytes = bytes.saturating_add(size);
+        } else {
+            unknown += 1;
+        }
+    }
+    match (known, unknown) {
+        (_, 0) => download_mb(bytes),
+        (true, n) => format!("{} + {n} unknown", download_mb(bytes)),
+        (false, n) => format!("{n} unknown"),
     }
 }
 
@@ -108,11 +135,7 @@ pub fn relative_time(ms: i64) -> String {
 }
 
 pub fn source_label(source: PackageSource) -> &'static str {
-    match source {
-        PackageSource::Rpm => "RPM",
-        PackageSource::Flatpak => "Flatpak",
-        PackageSource::Snap => "Snap",
-    }
+    source.label()
 }
 
 pub fn source_full_label(source: PackageSource, installation: Option<&str>) -> String {
@@ -178,8 +201,15 @@ mod tests {
     fn formats_sizes_and_percentages() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1_536), "1.5 KB");
-        assert_eq!(format_bytes(142_606_336_000), "133 GB");
+        assert_eq!(format_bytes(1_536), "1.5 KiB");
+        assert_eq!(format_bytes(142_606_336_000), "133 GiB");
+        assert_eq!(download_mb(20_086_433), "20.09 MB");
+        assert_eq!(download_mb(1), "<0.01 MB");
+        assert_eq!(
+            download_total([Some(1_000_000), None, Some(0)]),
+            "1.00 MB + 1 unknown"
+        );
+        assert_eq!(download_total([None, None]), "2 unknown");
         assert_eq!(format_size_optional(0), "—");
         assert_eq!(format_percent(50, 200), 25);
         assert_eq!(format_percent(10, 0), 0);

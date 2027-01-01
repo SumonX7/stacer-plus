@@ -3,6 +3,7 @@ use leptos::task::spawn_local;
 use serde::Serialize;
 use stacer_plus_shared::ProcessItem;
 
+use super::overview::MetricsWarning;
 use crate::bridge;
 use crate::components::{ErrorPanel, PageHead, SkeletonRows, Spinner};
 use crate::format::{format_bytes, format_uptime};
@@ -21,6 +22,48 @@ enum SortMode {
 struct KillArgs {
     pid: u32,
     force: bool,
+}
+
+fn display_command(cmd: String) -> String {
+    if cmd.trim().is_empty() {
+        "Command line unavailable".to_string()
+    } else {
+        cmd
+    }
+}
+
+fn process_status(status: &str) -> &'static str {
+    match status {
+        "Run" => "Running",
+        "Sleep" => "Sleeping",
+        "Stop" => "Stopped",
+        "Tracing" => "Tracing stop",
+        "UninterruptibleDiskSleep" => "Waiting for I/O",
+        "LockBlocked" => "Waiting for lock",
+        "Wakekill" => "Waking to exit",
+        "Waking" => "Waking",
+        "Idle" => "Idle",
+        "Parked" => "Parked",
+        "Dead" => "Dead",
+        "Zombie" => "Zombie",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_status_explains_kernel_states() {
+        assert_eq!(process_status("Run"), "Running");
+        assert_eq!(process_status("Sleep"), "Sleeping");
+        assert_eq!(
+            process_status("UninterruptibleDiskSleep"),
+            "Waiting for I/O"
+        );
+        assert_eq!(process_status("Unknown(63)"), "Unknown");
+    }
 }
 
 #[component]
@@ -54,12 +97,11 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
 
     let filtered = Memo::new(move |_| {
         let Load::Ready(items) = state.processes.get() else {
-            return (Vec::new(), 0usize, 0u64);
+            return (Vec::new(), 0usize);
         };
         let query = search.get().trim().to_lowercase();
         let mode = sort.get();
         let total = items.len();
-        let total_memory: u64 = items.iter().map(|item| item.memory_bytes).sum();
         let mut items: Vec<ProcessItem> = items
             .into_iter()
             .filter(|item| {
@@ -86,7 +128,7 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
             }),
             SortMode::Pid => items.sort_by(|a, b| a.pid.cmp(&b.pid)),
         }
-        (items, total, total_memory)
+        (items, total)
     });
 
     let kill = move |pid: u32, name: String, force: bool| {
@@ -121,7 +163,7 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
         <div class="screen">
             <PageHead
                 title="Processes"
-                subtitle="Running processes sorted by resource use. Refreshes every three seconds while this page is open."
+                subtitle="User threads are grouped with their process. Auto-refresh checks every three seconds."
             >
                 <button
                     type="button"
@@ -146,7 +188,7 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
                 view! {
                     <section class="panel confirm-panel" role="alertdialog" aria-label="Confirm ending process">
                         <h2>{format!("End {} (PID {})?", process.name, process.pid)}</h2>
-                        <p class="mono-text confirm-command">{process.cmd.clone()}</p>
+                        <p class="mono-text confirm-command">{display_command(process.cmd)}</p>
                         <p>"Unsaved work in this program will be lost. End asks the process to quit; Force kill stops it immediately."</p>
                         <div class="confirm-actions">
                             <button
@@ -183,6 +225,7 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
                 }
             })}
 
+            <MetricsWarning state />
             <div class="panel toolbar-panel">
                 <div class="toolbar-row">
                     <div class="search-field">
@@ -224,17 +267,16 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
                 </div>
                 <div class="toolbar-row toolbar-row--secondary">
                     <span class="result-count">
-                        {move || {
-                            let (items, total, total_memory) = filtered.get();
-                            format!(
-                                "{} of {} processes · {} memory in use",
-                                items.len(),
-                                total,
-                                format_bytes(total_memory)
-                            )
-                        }}
+                        {move || state.processes.with(|load| matches!(load, Load::Ready(_))).then(|| {
+                            filtered.with(|(items, total)| format!("{} of {total} processes · ", items.len()))
+                        })}
+                        {move || state.metrics.with(|sample| match &sample.data {
+                            Some(m) => format!("System RAM: {} used of {}", format_bytes(m.used_memory), format_bytes(m.total_memory)),
+                            None => "System RAM unavailable".into(),
+                        })}
                     </span>
                 </div>
+                <p class="panel-sub">"Resident memory (RSS) includes shared pages. Adding process values can count the same memory more than once."</p>
             </div>
 
             {move || match state.processes.get() {
@@ -249,7 +291,7 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
                 }
                 .into_any(),
                 Load::Ready(_) => {
-                    let (items, _, _) = filtered.get();
+                    let (items, _) = filtered.get();
                     if items.is_empty() {
                         view! {
                             <div class="panel state-panel">
@@ -266,9 +308,9 @@ pub fn ProcessesScreen(state: AppState) -> impl IntoView {
                                         <tr>
                                             <th scope="col" class="pid-col">"PID"</th>
                                             <th scope="col">"Process"</th>
-                                            <th scope="col">"User"</th>
-                                            <th scope="col" class="num">"CPU"</th>
-                                            <th scope="col" class="num">"Memory"</th>
+                                            <th scope="col">"User ID"</th>
+                                            <th scope="col" class="num" title="100% is one logical CPU. A process can use more than one.">"CPU"</th>
+                                            <th scope="col" class="num">"RSS"</th>
                                             <th scope="col">"Status"</th>
                                             <th scope="col">"Uptime"</th>
                                             <th scope="col"><span class="sr-only">"Actions"</span></th>
@@ -295,19 +337,20 @@ fn process_row(
     let pid = process.pid;
     let is_busy = move || busy.get() == Some(pid);
     let click_process = process.clone();
+    let command = display_command(process.cmd);
     view! {
         <tr class=move || if is_busy() { "is-busy" } else { "" }>
             <td class="pid-cell">{pid}</td>
             <td>
                 <div class="process-name">
                     <span class="process-title">{process.name.clone()}</span>
-                    <span class="process-cmd mono-text">{process.cmd.clone()}</span>
+                    <span class="process-cmd mono-text" title=command.clone()>{command.clone()}</span>
                 </div>
             </td>
             <td class="process-user">{process.user.clone()}</td>
             <td class="num mono-text">{format!("{:.1}%", process.cpu_usage)}</td>
             <td class="num mono-text">{format_bytes(process.memory_bytes)}</td>
-            <td><span class="badge badge--soft">{process.status.clone()}</span></td>
+            <td><span class="badge badge--soft">{process_status(&process.status)}</span></td>
             <td class="mono-text cell-nowrap">{format_uptime(process.run_time_secs)}</td>
             <td class="row-actions">
                 {move || if is_busy() {

@@ -1,13 +1,13 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use stacer_plus_shared::{
     ActivityEntry, IpcError, OperationLog, OperationResult, PackageSource, RefreshRequest,
-    RemoveRequest, SnapshotRequest, UpdateRequest,
+    RemoveRequest, SnapshotRequest, UpdateAction, UpdatePlan, UpdateRequest,
 };
 
 use crate::activity;
@@ -15,16 +15,46 @@ use crate::packages::{self, split_flatpak_target};
 use crate::protection::{
     rpm_protection, snap_protection, validate_installation, validate_package_name,
 };
-use crate::util::{
-    find_program, is_safe_operation_id, now_ms, run_program,
-};
+use crate::util::{find_program, is_safe_operation_id, now_ms, run_program};
 
 const STREAM_LOG_LIMIT: usize = 500;
+
+mod progress;
+pub(crate) mod removal;
+#[cfg(test)]
+mod removal_tests;
+pub(crate) mod unused;
+#[cfg(test)]
+mod update_tests;
+pub(crate) mod updates;
+pub(crate) use updates::apply_updates;
+
+// A privileged RPM worker is tied to the exact review it returned.
+struct ReviewSession<T> {
+    child: Option<Child>,
+    request: T,
+}
+
+impl<T> Drop for ReviewSession<T> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // EOF is cancellation, including when the window closes mid-review.
+            drop(child.stdin.take());
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct OperationState {
     busy: Arc<AtomicBool>,
     active_log: Arc<Mutex<OperationLog>>,
+    removal: Arc<Mutex<Option<ReviewSession<RemoveRequest>>>>,
+    update: Arc<Mutex<Option<ReviewSession<(UpdateAction, UpdatePlan)>>>>,
+    unused: Arc<Mutex<Option<UpdatePlan>>>,
+    review_epoch: Arc<AtomicU64>,
 }
 
 impl OperationState {
@@ -32,11 +62,37 @@ impl OperationState {
         Self {
             busy: Arc::new(AtomicBool::new(false)),
             active_log: Arc::new(Mutex::new(OperationLog::default())),
+            removal: Arc::new(Mutex::new(None)),
+            update: Arc::new(Mutex::new(None)),
+            unused: Arc::new(Mutex::new(None)),
+            review_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel_review(&self) {
+        self.review_epoch.fetch_add(1, Ordering::SeqCst);
+        crate::packages::local::cancel();
+        if let Ok(mut review) = self.removal.lock() {
+            review.take();
+        }
+        if let Ok(mut review) = self.update.lock() {
+            review.take();
+        }
+        if let Ok(mut review) = self.unused.lock() {
+            review.take();
+        }
+    }
+
+    pub(crate) fn review_token(&self) -> u64 {
+        self.review_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn review_is_current(&self, token: u64) -> bool {
+        self.review_token() == token
     }
 
     pub fn snapshot_log(&self) -> OperationLog {
@@ -46,7 +102,7 @@ impl OperationState {
             .unwrap_or_default()
     }
 
-    fn begin(&self, operation_id: &str) -> Result<BusyGuard, IpcError> {
+    pub(crate) fn begin(&self, operation_id: &str) -> Result<BusyGuard, IpcError> {
         if !is_safe_operation_id(operation_id) {
             return Err(IpcError::new(
                 "invalid_operation_id",
@@ -67,6 +123,7 @@ impl OperationState {
             *log = OperationLog {
                 operation_id: Some(operation_id.to_string()),
                 lines: Vec::new(),
+                progress: None,
             };
         }
         Ok(BusyGuard {
@@ -80,6 +137,9 @@ impl OperationState {
         };
         if log.operation_id.as_deref() != Some(operation_id) {
             return;
+        }
+        if let Some(progress) = progress::parse(&line) {
+            log.progress = Some(progress);
         }
         log.lines.push(line);
         if log.lines.len() > STREAM_LOG_LIMIT {
@@ -125,22 +185,22 @@ struct RunOutcome {
 }
 
 fn read_stream<R: Read>(reader: R, state: OperationState, operation_id: String) {
-    let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
-    loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let text = String::from_utf8_lossy(&buffer);
-        for part in text.split(['\r', '\n']) {
-            let cleaned = part.trim_end();
-            if cleaned.is_empty() {
-                continue;
+    // Terminal progress often overwrites a line with CR long before the next LF.
+    for byte in BufReader::new(reader)
+        .bytes()
+        .map_while(Result::ok)
+        .chain([b'\n'])
+    {
+        if matches!(byte, b'\r' | b'\n') {
+            let text = String::from_utf8_lossy(&buffer);
+            let line = text.trim_end();
+            if !line.is_empty() {
+                state.push_line(&operation_id, line.chars().take(2_000).collect());
             }
-            let line: String = cleaned.chars().take(2_000).collect();
-            state.push_line(&operation_id, line);
+            buffer.clear();
+        } else if buffer.len() < 8_000 {
+            buffer.push(byte);
         }
     }
 }
@@ -160,7 +220,7 @@ fn run_logged(
     if program.file_name().and_then(|name| name.to_str()) != Some("pkexec") {
         command.env("LC_ALL", "C").env("LANG", "C");
     }
-    let mut child = command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         IpcError::new(
             "spawn_failed",
             format!("Stacer Plus could not start {}.", program.display()),
@@ -168,6 +228,14 @@ fn run_logged(
         .with_detail(error.to_string())
     })?;
 
+    finish_logged(state, operation_id, child)
+}
+
+fn finish_logged(
+    state: &OperationState,
+    operation_id: &str,
+    mut child: std::process::Child,
+) -> Result<RunOutcome, IpcError> {
     let stdout_handle = child.stdout.take().map(|pipe| {
         let state = state.clone();
         let operation_id = operation_id.to_string();
@@ -180,8 +248,11 @@ fn run_logged(
     });
 
     let status = child.wait().map_err(|error| {
-        IpcError::new("wait_failed", "Stacer Plus lost track of the running command.")
-            .with_detail(error.to_string())
+        IpcError::new(
+            "wait_failed",
+            "Stacer Plus lost track of the running command.",
+        )
+        .with_detail(error.to_string())
     })?;
     if let Some(handle) = stdout_handle {
         let _ = handle.join();
@@ -216,11 +287,7 @@ fn require_pkexec() -> Result<PathBuf, IpcError> {
     Ok(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
-fn privileged(
-    pkexec: &Path,
-    tool: &Path,
-    args: &[String],
-) -> (PathBuf, Vec<String>) {
+fn privileged(pkexec: &Path, tool: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
     let mut full = Vec::with_capacity(args.len() + 1);
     full.push(tool.to_string_lossy().to_string());
     full.extend(args.iter().cloned());
@@ -234,10 +301,11 @@ fn outcome_summary(outcome: &RunOutcome, success_text: &str) -> String {
     match outcome.exit_code {
         Some(126) => "Authentication was cancelled. Nothing was changed.".to_string(),
         Some(127) => {
-            "Administrator permission was denied or pkexec could not start the command."
-                .to_string()
+            "Administrator permission was denied or pkexec could not start the command.".to_string()
         }
-        Some(code) => format!("The command failed with exit status {code}. Review the log for details."),
+        Some(code) => {
+            format!("The command failed with exit status {code}. Review the log for details.")
+        }
         None => "The command stopped before it finished. Review the log for details.".to_string(),
     }
 }
@@ -285,7 +353,10 @@ fn finalize(
         duration_ms,
     };
     if let Err(error) = activity::save_to(app_data_dir, entry.clone()) {
-        log.push(format!("[Stacer Plus] History was not saved: {}", error.message));
+        log.push(format!(
+            "[Stacer Plus] History was not saved: {}",
+            error.message
+        ));
     }
     OperationResult {
         operation_id: operation_id.to_string(),
@@ -306,13 +377,40 @@ pub fn uninstall(
 ) -> Result<OperationResult, IpcError> {
     let started = Instant::now();
     let _guard = state.begin(&request.operation_id)?;
+    if request.id.starts_with("local:") {
+        packages::local::remove(
+            &request.operation_id,
+            &request.id,
+            &request.reviewed_changes,
+        )?;
+        let display_name = request
+            .id
+            .strip_prefix("local:")
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or("local application")
+            .to_string();
+        return Ok(finalize(
+            state,
+            app_data_dir,
+            &request.operation_id,
+            "uninstall",
+            request.id,
+            display_name.clone(),
+            PackageSource::Local,
+            format!("Remove {display_name}"),
+            true,
+            Some(0),
+            "Moved the verified local files to Trash.".to_string(),
+            started.elapsed().as_millis() as u64,
+        ));
+    }
     let plan = plan_uninstall(&request)?;
-    let outcome = run_logged(
-        state,
-        &request.operation_id,
-        &plan.program,
-        &plan.args,
-    )?;
+    let outcome = if plan.source == PackageSource::Rpm {
+        removal::confirm(state, &request)?
+    } else {
+        run_logged(state, &request.operation_id, &plan.program, &plan.args)?
+    };
     let summary = outcome_summary(&outcome, &plan.success_text);
     packages::invalidate_caches();
     Ok(finalize(
@@ -331,37 +429,168 @@ pub fn uninstall(
     ))
 }
 
-fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
-    if let Some(name) = request.id.strip_prefix("rpm:") {
-        if !validate_package_name(PackageSource::Rpm, name) {
-            return Err(IpcError::new("invalid_target", "That RPM package name is not valid."));
-        }
-        if let Some(reason) = rpm_protection(name) {
-            return Err(IpcError::new("protected", reason));
-        }
-        let rpm = require_tool("rpm", "RPM")?;
-        let zypper = require_tool("zypper", "zypper")?;
-        let pkexec = require_pkexec()?;
-        let probe = run_program(&rpm, &["-q", name]).map_err(|error| {
-            IpcError::new("probe_failed", "Stacer Plus could not check the RPM database.")
-                .with_detail(error.to_string())
+pub fn preview_removal(
+    state: &OperationState,
+    request: &RemoveRequest,
+) -> Result<Vec<String>, IpcError> {
+    let _guard = state.begin(&request.operation_id)?;
+    if request.id.starts_with("local:") {
+        return packages::local::preview(&request.operation_id, &request.id);
+    }
+    if !request.id.starts_with("rpm:") {
+        return Err(IpcError::new("invalid_target", "Choose an RPM package."));
+    }
+    removal::review(state, request, &plan_uninstall(request)?)
+}
+
+fn simulate_removal(zypper: &Path, args: &[String], id: &str) -> Result<Vec<String>, IpcError> {
+    let mut args = args.to_vec();
+    args.insert(0, "--xmlout".into());
+    args.insert(args.len() - 1, "--dry-run".into());
+    let output = Command::new(zypper)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            IpcError::new("preview_failed", "Could not start the Zypper dry run.")
+                .with_detail(e.to_string())
         })?;
-        if !probe.status.success() {
+    if !output.status.success() {
+        let message = match output.status.code() {
+            Some(126 | 127) => "Permission to check the removal plan was cancelled or denied.",
+            _ => "Zypper could not resolve this removal. No packages were removed.",
+        };
+        return Err(IpcError::new("preview_failed", message)
+            .with_detail(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+    }
+    parse_removal_summary(&String::from_utf8_lossy(&output.stdout), id)
+}
+
+fn parse_removal_summary(xml: &str, id: &str) -> Result<Vec<String>, IpcError> {
+    let invalid = || {
+        IpcError::new("preview_failed", "The package manager did not return a complete plan for this exact version. Reload Installed software.")
+    };
+    let doc = roxmltree::Document::parse(xml).map_err(|_| invalid())?;
+    let summary = doc
+        .descendants()
+        .find(|n| n.has_tag_name("install-summary"))
+        .ok_or_else(invalid)?;
+    let mut found = false;
+    let mut changes = Vec::new();
+    for group in summary.children().filter(|n| n.is_element()) {
+        let action = group
+            .tag_name()
+            .name()
+            .strip_prefix("to-")
+            .ok_or_else(invalid)?;
+        for node in group.children().filter(|n| n.is_element()) {
+            if !node.has_tag_name("solvable") {
+                return Err(invalid());
+            }
+            let name = node.attribute("name").ok_or_else(invalid)?;
+            let arch = node.attribute("arch").ok_or_else(invalid)?;
+            let edition = node.attribute("edition").ok_or_else(invalid)?;
+            let edition = edition.strip_prefix("0:").unwrap_or(edition);
+            if action == "remove" {
+                if let Some(reason) = rpm_protection(name) {
+                    return Err(IpcError::new(
+                        "protected",
+                        format!("Removal would also remove {name}. {reason}"),
+                    ));
+                }
+                found |= id == format!("rpm:{name}:{arch}:{edition}");
+            }
+            changes.push(format!("{action}  {name}.{arch}  {edition}"));
+        }
+    }
+    if !found
+        || summary
+            .attribute("packages-to-change")
+            .is_some_and(|s| s.parse::<usize>().ok() != Some(changes.len()))
+    {
+        return Err(invalid());
+    }
+    changes.sort();
+    Ok(changes)
+}
+
+fn validate_rpm_id(id: &str) -> Result<(&str, &str, &str), IpcError> {
+    let key = id
+        .strip_prefix("rpm:")
+        .ok_or_else(|| IpcError::new("invalid_target", "Choose an RPM package."))?;
+    let mut parts = key.splitn(3, ':');
+    let name = parts.next().unwrap_or_default();
+    if !validate_package_name(PackageSource::Rpm, name) {
+        return Err(IpcError::new(
+            "invalid_target",
+            "That RPM package name is not valid.",
+        ));
+    }
+    if let Some(reason) = rpm_protection(name) {
+        return Err(IpcError::new("protected", reason));
+    }
+    let arch = parts.next().unwrap_or_default();
+    let edition = parts.next().unwrap_or_default();
+    if !crate::util::is_safe_token(arch, 64, false)
+        || edition.is_empty()
+        || edition.len() > 256
+        || !edition
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+~^_:-".contains(&b))
+    {
+        return Err(IpcError::new(
+            "invalid_target",
+            "Reload Installed software to select an exact RPM version.",
+        ));
+    }
+    Ok((name, arch, edition))
+}
+
+fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
+    if request.id.starts_with("rpm:") {
+        let (name, arch, edition) = validate_rpm_id(&request.id)?;
+        let rpm = require_tool("rpm", "RPM")?;
+        let pkexec = require_pkexec()?;
+        let probe = run_program(
+            &rpm,
+            &[
+                "-q",
+                "--qf",
+                "%{NAME}\t%{ARCH}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n",
+                name,
+            ],
+        )
+        .map_err(|error| {
+            IpcError::new(
+                "probe_failed",
+                "Stacer Plus could not check the RPM database.",
+            )
+            .with_detail(error.to_string())
+        })?;
+        let installed = String::from_utf8_lossy(&probe.stdout).lines().any(|line| {
+            let mut fields = line.split('\t');
+            fields.next() == Some(name)
+                && fields.next() == Some(arch)
+                && fields
+                    .next()
+                    .is_some_and(|v| v.strip_prefix("0:").unwrap_or(v) == edition)
+        });
+        if !probe.status.success() || !installed {
             return Err(IpcError::new(
                 "not_installed",
                 format!("{name} is not installed as an RPM package."),
             ));
         }
-        let mut args = vec![
-            "--non-interactive".to_string(),
-            "--no-refresh".to_string(),
-            "remove".to_string(),
-        ];
-        if request.remove_unused_deps {
-            args.push("--clean-deps".to_string());
+        let helper = Path::new("/usr/bin/stacer-plus");
+        if std::env::current_exe().ok().as_deref() != Some(helper) {
+            return Err(IpcError::new(
+                "helper_missing",
+                "Open the system-installed Stacer Plus RPM to authorize removal.",
+            ));
         }
-        args.push(name.to_string());
-        let (program, args) = privileged(&pkexec, &zypper, &args);
+        let (program, mut args) =
+            privileged(&pkexec, helper, &[removal::FLAG.into(), request.id.clone()]);
+        args.insert(0, "--disable-internal-agent".into());
         return Ok(OperationPlan {
             title: format!("Uninstall {name}"),
             action: "uninstall",
@@ -376,10 +605,16 @@ fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
 
     if request.id.starts_with("flatpak:") {
         let Some((scope, app_id)) = split_flatpak_target(&request.id) else {
-            return Err(IpcError::new("invalid_target", "That Flatpak app id is not valid."));
+            return Err(IpcError::new(
+                "invalid_target",
+                "That Flatpak app id is not valid.",
+            ));
         };
-        if !validate_installation(scope) || !validate_package_name(PackageSource::Flatpak, app_id) {
-            return Err(IpcError::new("invalid_target", "That Flatpak app id is not valid."));
+        if !validate_installation(scope) {
+            return Err(IpcError::new(
+                "invalid_target",
+                "That Flatpak app id is not valid.",
+            ));
         }
         if scope != "system" && scope != "user" {
             return Err(IpcError::new(
@@ -388,7 +623,7 @@ fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
             ));
         }
         let flatpak = require_tool("flatpak", "Flatpak")?;
-        let installation_arg = format!("--installation={scope}");
+        let installation_arg = format!("--{scope}");
         let probe = run_program(
             &flatpak,
             &[
@@ -396,16 +631,19 @@ fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
                 "list",
                 "--app",
                 "--columns",
-                "application",
+                "ref",
             ],
         )
         .map_err(|error| {
-            IpcError::new("probe_failed", "Stacer Plus could not check installed Flatpak apps.")
-                .with_detail(error.to_string())
+            IpcError::new(
+                "probe_failed",
+                "Stacer Plus could not check installed Flatpak apps.",
+            )
+            .with_detail(error.to_string())
         })?;
-        let installed = String::from_utf8_lossy(&probe.stdout)
-            .lines()
-            .any(|line| line.trim() == app_id);
+        let installed = String::from_utf8_lossy(&probe.stdout).lines().any(|line| {
+            line.trim().trim_start_matches("app/") == app_id.trim_start_matches("app/")
+        });
         if !probe.status.success() || !installed {
             return Err(IpcError::new(
                 "not_installed",
@@ -443,7 +681,10 @@ fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
 
     if let Some(name) = request.id.strip_prefix("snap:") {
         if !validate_package_name(PackageSource::Snap, name) {
-            return Err(IpcError::new("invalid_target", "That Snap name is not valid."));
+            return Err(IpcError::new(
+                "invalid_target",
+                "That Snap name is not valid.",
+            ));
         }
         if let Some(reason) = snap_protection(name) {
             return Err(IpcError::new("protected", reason));
@@ -451,8 +692,11 @@ fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
         let snap = require_tool("snap", "Snap")?;
         let pkexec = require_pkexec()?;
         let probe = run_program(&snap, &["list", name]).map_err(|error| {
-            IpcError::new("probe_failed", "Stacer Plus could not check installed snaps.")
-                .with_detail(error.to_string())
+            IpcError::new(
+                "probe_failed",
+                "Stacer Plus could not check installed snaps.",
+            )
+            .with_detail(error.to_string())
         })?;
         if !probe.status.success() {
             return Err(IpcError::new(
@@ -479,166 +723,6 @@ fn plan_uninstall(request: &RemoveRequest) -> Result<OperationPlan, IpcError> {
     ))
 }
 
-pub fn apply_updates(
-    state: &OperationState,
-    app_data_dir: &Path,
-    request: UpdateRequest,
-) -> Result<OperationResult, IpcError> {
-    let started = Instant::now();
-    let _guard = state.begin(&request.operation_id)?;
-
-    let (action_target, display_name, title, success_text, outcomes) = match request.source {
-        PackageSource::Rpm => {
-            let zypper = require_tool("zypper", "zypper")?;
-            let pkexec = require_pkexec()?;
-            let (program, args) = privileged(
-                &pkexec,
-                &zypper,
-                &[
-                    "--non-interactive".to_string(),
-                    "--auto-agree-with-licenses".to_string(),
-                    "update".to_string(),
-                ],
-            );
-            let outcome = run_logged(state, &request.operation_id, &program, &args)?;
-            (
-                "zypper".to_string(),
-                "RPM packages".to_string(),
-                "Install RPM updates".to_string(),
-                "RPM updates installed.".to_string(),
-                vec![outcome],
-            )
-        }
-        PackageSource::Flatpak => {
-            let flatpak = require_tool("flatpak", "Flatpak")?;
-            let mut outcomes = Vec::new();
-            let mut first_failure: Option<RunOutcome> = None;
-
-            let system_pending = flatpak_has_pending_updates(&flatpak, "system")?;
-            let user_pending = flatpak_has_pending_updates(&flatpak, "user")?;
-            if !system_pending && !user_pending {
-                return Err(IpcError::new(
-                    "no_updates",
-                    "No Flatpak updates are pending right now.",
-                ));
-            }
-            if system_pending {
-                let pkexec = require_pkexec()?;
-                let (program, args) = privileged(
-                    &pkexec,
-                    &flatpak,
-                    &[
-                        "update".to_string(),
-                        "--noninteractive".to_string(),
-                        "--system".to_string(),
-                    ],
-                );
-                let outcome = run_logged(state, &request.operation_id, &program, &args)?;
-                outcomes.push(outcome);
-                if !outcome.success {
-                    first_failure = Some(outcome);
-                }
-            }
-            if user_pending && first_failure.is_none() {
-                let args = [
-                    "update".to_string(),
-                    "--noninteractive".to_string(),
-                    "--user".to_string(),
-                ];
-                let outcome = run_logged(state, &request.operation_id, &flatpak, &args)?;
-                outcomes.push(outcome);
-                if !outcome.success {
-                    first_failure = Some(outcome);
-                }
-            }
-            (
-                "flatpak".to_string(),
-                "Flatpak apps".to_string(),
-                "Install Flatpak updates".to_string(),
-                "Flatpak apps updated.".to_string(),
-                first_failure.map_or(outcomes, |failure| vec![failure]),
-            )
-        }
-        PackageSource::Snap => {
-            let snap = require_tool("snap", "Snap")?;
-            let pkexec = require_pkexec()?;
-            let (program, args) = privileged(&pkexec, &snap, &["refresh".to_string()]);
-            let outcome = run_logged(state, &request.operation_id, &program, &args)?;
-            (
-                "snap".to_string(),
-                "Snap packages".to_string(),
-                "Update Snap packages".to_string(),
-                "Snap packages updated.".to_string(),
-                vec![outcome],
-            )
-        }
-    };
-
-    let outcome = outcomes.last().copied().unwrap_or(RunOutcome {
-        success: false,
-        exit_code: None,
-    });
-    let overall_success = outcome.success && outcomes.iter().all(|item| item.success);
-    let summary = if overall_success {
-        success_text
-    } else {
-        outcome_summary(&outcome, &success_text)
-    };
-    packages::invalidate_caches();
-
-    Ok(finalize(
-        state,
-        app_data_dir,
-        &request.operation_id,
-        "update",
-        action_target,
-        display_name,
-        request.source,
-        title,
-        overall_success,
-        outcome.exit_code,
-        summary,
-        started.elapsed().as_millis() as u64,
-    ))
-}
-
-fn flatpak_has_pending_updates(flatpak: &Path, scope: &str) -> Result<bool, IpcError> {
-    let installation_arg = format!("--installation={scope}");
-    let output = run_program(
-        flatpak,
-        &[
-            installation_arg.as_str(),
-            "remote-ls",
-            "--updates",
-            "--app",
-            "--columns",
-            "application",
-        ],
-    )
-    .map_err(|error| {
-        IpcError::new("probe_failed", "Stacer Plus could not check pending Flatpak updates.")
-            .with_detail(error.to_string())
-    })?;
-    if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr).to_lowercase();
-        if scope == "user"
-            && (text.contains("no such installation")
-                || text.contains("not found")
-                || text.contains("does not exist"))
-        {
-            return Ok(false);
-        }
-        return Err(IpcError::new(
-            "probe_failed",
-            format!("Stacer Plus could not check {scope} Flatpak updates."),
-        )
-        .with_detail(String::from_utf8_lossy(&output.stderr).trim().to_string()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| !line.trim().is_empty()))
-}
-
 pub fn refresh_repositories(
     state: &OperationState,
     app_data_dir: &Path,
@@ -651,13 +735,10 @@ pub fn refresh_repositories(
     let (program, args) = privileged(
         &pkexec,
         &zypper,
-        &[
-            "--non-interactive".to_string(),
-            "refresh".to_string(),
-        ],
+        &["--non-interactive".to_string(), "refresh".to_string()],
     );
     let outcome = run_logged(state, &request.operation_id, &program, &args)?;
-    let summary = outcome_summary(&outcome, "Repository metadata refreshed.");
+    let (success, summary) = updates::zypper_result(&outcome, "Repository metadata refreshed.");
     packages::invalidate_caches();
     Ok(finalize(
         state,
@@ -668,113 +749,11 @@ pub fn refresh_repositories(
         "Repositories".to_string(),
         PackageSource::Rpm,
         "Refresh repositories".to_string(),
-        outcome.success,
+        success,
         outcome.exit_code,
         summary,
         started.elapsed().as_millis() as u64,
     ))
-}
-
-pub fn dist_upgrade(
-    state: &OperationState,
-    app_data_dir: &Path,
-    request: RefreshRequest,
-) -> Result<OperationResult, IpcError> {
-    let started = Instant::now();
-    let _guard = state.begin(&request.operation_id)?;
-    let zypper = require_tool("zypper", "zypper")?;
-    let pkexec = require_pkexec()?;
-    let (program, args) = privileged(
-        &pkexec,
-        &zypper,
-        &[
-            "--non-interactive".to_string(),
-            "--auto-agree-with-licenses".to_string(),
-            "dup".to_string(),
-            "--force-resolution".to_string(),
-        ],
-    );
-    let outcome = run_logged(state, &request.operation_id, &program, &args)?;
-    let summary = outcome_summary(&outcome, "Tumbleweed distribution upgrade completed.");
-    packages::invalidate_caches();
-    Ok(finalize(
-        state,
-        app_data_dir,
-        &request.operation_id,
-        "dist-upgrade",
-        "zypper".to_string(),
-        "openSUSE Tumbleweed".to_string(),
-        PackageSource::Rpm,
-        "Full distribution upgrade".to_string(),
-        outcome.success,
-        outcome.exit_code,
-        summary,
-        started.elapsed().as_millis() as u64,
-    ))
-}
-
-pub fn cleanup_flatpak_unused(
-    state: &OperationState,
-    app_data_dir: &Path,
-    request: RefreshRequest,
-) -> Result<OperationResult, IpcError> {
-    let started = Instant::now();
-    let _guard = state.begin(&request.operation_id)?;
-    let flatpak = require_tool("flatpak", "Flatpak")?;
-    let mut outcomes = Vec::new();
-    for scope in ["system", "user"] {
-        if scope == "user" && !flatpak_installation_exists(&flatpak, "user") {
-            continue;
-        }
-        let args = vec![
-            "uninstall".to_string(),
-            "--unused".to_string(),
-            "--noninteractive".to_string(),
-            format!("--{scope}"),
-        ];
-        let outcome = if scope == "system" {
-            let pkexec = require_pkexec()?;
-            let (program, privileged_args) = privileged(&pkexec, &flatpak, &args);
-            run_logged(state, &request.operation_id, &program, &privileged_args)?
-        } else {
-            run_logged(state, &request.operation_id, &flatpak, &args)?
-        };
-        outcomes.push(outcome);
-    }
-    let outcome = outcomes.last().copied().unwrap_or(RunOutcome {
-        success: false,
-        exit_code: None,
-    });
-    let overall_success = !outcomes.is_empty() && outcomes.iter().all(|item| item.success);
-    let summary = if overall_success {
-        "Unused Flatpak runtimes were removed.".to_string()
-    } else {
-        outcome_summary(&outcome, "Unused Flatpak runtimes were removed.")
-    };
-    packages::invalidate_caches();
-    Ok(finalize(
-        state,
-        app_data_dir,
-        &request.operation_id,
-        "cleanup",
-        "flatpak".to_string(),
-        "Unused Flatpak runtimes".to_string(),
-        PackageSource::Flatpak,
-        "Clean unused Flatpak runtimes".to_string(),
-        overall_success,
-        outcome.exit_code,
-        summary,
-        started.elapsed().as_millis() as u64,
-    ))
-}
-
-fn flatpak_installation_exists(flatpak: &Path, scope: &str) -> bool {
-    let installation_arg = format!("--installation={scope}");
-    run_program(
-        flatpak,
-        &[installation_arg.as_str(), "list", "--columns", "application"],
-    )
-    .is_ok_and(|output| output.status.success())
 }
 
 pub fn rollback_snapshot(
@@ -790,6 +769,10 @@ pub fn rollback_snapshot(
         ));
     }
     let _guard = state.begin(&request.operation_id)?;
+    // The UI list is only a display cache. Re-list immediately before any
+    // privileged command so an old or changed snapshot cannot be authorized.
+    let current = crate::stacer::snapshots::SnapshotManager::list()?;
+    crate::stacer::snapshots::validate_rollback(&current, request.id)?;
     let snapper = require_tool("snapper", "Snapper")?;
     let pkexec = require_pkexec()?;
     let (program, args) = privileged(
@@ -830,6 +813,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removal_needs_exact_target_and_cannot_include_protected_dependencies() {
+        let xml = r#"<stream><install-summary packages-to-change="2"><to-remove><solvable name="demo" edition="1-2" arch="x86_64"/><solvable name="extra" edition="3" arch="noarch"/></to-remove></install-summary></stream>"#;
+        let id = "rpm:demo:x86_64:1-2";
+        assert_eq!(
+            parse_removal_summary(xml, id).unwrap(),
+            ["remove  demo.x86_64  1-2", "remove  extra.noarch  3"]
+        );
+        assert!(parse_removal_summary(xml, "rpm:demo:x86_64:2-1").is_err());
+        assert_eq!(
+            parse_removal_summary(&xml.replace("extra", "gnome-shell"), id)
+                .unwrap_err()
+                .code,
+            "protected"
+        );
+        assert!(parse_removal_summary("<stream/>", id).is_err());
+        assert!(parse_removal_summary(&xml.replace("change=\"2\"", "change=\"3\""), id).is_err());
+        assert_eq!(
+            stacer_plus_shared::rpm_target(id).unwrap(),
+            "demo.x86_64=1-2"
+        );
+    }
+
+    #[test]
     fn operation_state_rejects_concurrent_work_and_releases_guard() {
         let state = OperationState::new();
         let guard = state.begin("op-test-0001").unwrap();
@@ -856,6 +862,7 @@ mod tests {
         let request = RemoveRequest {
             operation_id: "op-test-0004".into(),
             id: "rpm:systemd".into(),
+            reviewed_changes: Vec::new(),
             remove_unused_deps: false,
             delete_data: false,
         };
@@ -876,6 +883,7 @@ mod tests {
             let request = RemoveRequest {
                 operation_id: "op-test-0005".into(),
                 id: id.into(),
+                reviewed_changes: Vec::new(),
                 remove_unused_deps: false,
                 delete_data: false,
             };
@@ -895,6 +903,7 @@ mod tests {
         let request = RemoveRequest {
             operation_id: "op-test-0006".into(),
             id: "snap:core22".into(),
+            reviewed_changes: Vec::new(),
             remove_unused_deps: false,
             delete_data: false,
         };

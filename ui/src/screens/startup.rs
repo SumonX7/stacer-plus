@@ -17,6 +17,7 @@ struct ToggleStartup {
 #[derive(Serialize)]
 struct DeleteStartup {
     file_path: String,
+    restore_default: bool,
 }
 
 #[derive(Serialize)]
@@ -30,7 +31,7 @@ struct AddStartup {
 pub fn StartupScreen(state: AppState) -> impl IntoView {
     let search = RwSignal::new(String::new());
     let busy = RwSignal::new(Option::<String>::None);
-    let confirming_delete = RwSignal::new(Option::<String>::None);
+    let confirming_delete = RwSignal::new(Option::<(String, bool)>::None);
     let add_open = RwSignal::new(false);
     let add_busy = RwSignal::new(false);
     let new_name = RwSignal::new(String::new());
@@ -60,6 +61,7 @@ pub fn StartupScreen(state: AppState) -> impl IntoView {
     });
 
     let toggle = move |item: StartupAppItem| {
+        confirming_delete.set(None);
         if busy.get_untracked().is_some() {
             return;
         }
@@ -99,15 +101,18 @@ pub fn StartupScreen(state: AppState) -> impl IntoView {
         spawn_local(async move {
             let payload = DeleteStartup {
                 file_path: item.file_path.clone(),
+                restore_default: item.is_override,
             };
             let result = bridge::call_ok("delete_startup_app", bridge::args(&payload)).await;
             busy.set(None);
             match result {
                 Ok(()) => {
-                    state.toast(
-                        format!("Removed {} from startup apps.", item.name),
-                        ToastTone::Success,
-                    );
+                    let message = if item.is_override {
+                        format!("Restored the system default for {}.", item.name)
+                    } else {
+                        format!("Removed {} from startup apps.", item.name)
+                    };
+                    state.toast(message, ToastTone::Success);
                     state.reload_startup();
                 }
                 Err(error) => state.toast(error.message, ToastTone::Error),
@@ -137,7 +142,10 @@ pub fn StartupScreen(state: AppState) -> impl IntoView {
             add_busy.set(false);
             match result {
                 Ok(()) => {
-                    state.toast(format!("Added {} to startup apps.", name), ToastTone::Success);
+                    state.toast(
+                        format!("Added {} to startup apps.", name),
+                        ToastTone::Success,
+                    );
                     new_name.set(String::new());
                     new_exec.set(String::new());
                     new_comment.set(String::new());
@@ -153,7 +161,7 @@ pub fn StartupScreen(state: AppState) -> impl IntoView {
         <div class="screen">
             <PageHead
                 title="Startup Apps"
-                subtitle="Programs and desktop entries that launch automatically when you sign in."
+                subtitle="Startup apps for this desktop. Switching a system-wide app on or off only affects your account."
             >
                 <button
                     type="button"
@@ -290,7 +298,7 @@ pub fn StartupScreen(state: AppState) -> impl IntoView {
 fn startup_row(
     item: StartupAppItem,
     busy: RwSignal<Option<String>>,
-    confirming_delete: RwSignal<Option<String>>,
+    confirming_delete: RwSignal<Option<(String, bool)>>,
     toggle: impl Fn(StartupAppItem) + Copy + Send + Sync + 'static,
     remove: impl Fn(StartupAppItem) + Copy + Send + Sync + 'static,
 ) -> AnyView {
@@ -299,9 +307,19 @@ fn startup_row(
         let file_path = file_path.clone();
         move |_| busy.get().as_deref() == Some(file_path.as_str())
     });
+    let restore = item.is_override;
+    let action = if restore {
+        "Restore system default"
+    } else {
+        "Remove"
+    };
     let deleting = Memo::new({
         let file_path = file_path.clone();
-        move |_| confirming_delete.get().as_deref() == Some(file_path.as_str())
+        move |_| {
+            confirming_delete
+                .get()
+                .is_some_and(|(path, intent)| path == file_path && intent == restore)
+        }
     });
     let item_toggle = item.clone();
     let item_delete = item.clone();
@@ -330,6 +348,8 @@ fn startup_row(
                 </span>
                 {if item.is_system_wide {
                     view! { <span class="badge badge--warn">"System-wide"</span> }.into_any()
+                } else if restore {
+                    view! { <span class="badge badge--info">"User override"</span> }.into_any()
                 } else {
                     ().into_any()
                 }}
@@ -348,19 +368,24 @@ fn startup_row(
                         ().into_any()
                     }}
                 </button>
-                {if item.is_system_wide {
+                {move || if item.is_system_wide {
                     ().into_any()
                 } else if deleting.get() {
                     let item_for_remove = item_delete.clone();
+                    let question = if restore {
+                        format!("Delete your override for {name}? The system entry may start the app at your next login.")
+                    } else {
+                        format!("Remove {name} from startup apps?")
+                    };
                     view! {
-                        <div class="inline-confirm">
-                            <span>{format!("Remove {}?", name)}</span>
+                        <div class="inline-confirm" role="group" aria-label=action>
+                            <span>{question}</span>
                             <button
                                 type="button"
                                 class="btn btn--danger btn--sm"
                                 on:click=move |_| remove(item_for_remove.clone())
                             >
-                                "Remove"
+                                {action}
                             </button>
                             <button
                                 type="button"
@@ -373,16 +398,16 @@ fn startup_row(
                     }.into_any()
                 } else {
                     let path = file_path.clone();
-                    let label = format!("Remove {}", item.name);
+                    let label = format!("{action}: {name}");
                     view! {
                         <button
                             type="button"
-                            class="icon-btn"
+                            class="btn btn--ghost btn--sm"
                             aria-label=label
                             disabled=move || is_busy.get()
-                            on:click=move |_| confirming_delete.set(Some(path.clone()))
+                            on:click=move |_| confirming_delete.set(Some((path.clone(), restore)))
                         >
-                            <Icon name="trash" size=16 />
+                            {action}
                         </button>
                     }.into_any()
                 }}

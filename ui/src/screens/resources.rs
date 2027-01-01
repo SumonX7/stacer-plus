@@ -1,10 +1,57 @@
 use leptos::prelude::*;
 use stacer_plus_shared::{CpuCoreInfo, DiskInfo, NetworkStats, SystemMetrics};
 
+use super::overview::{
+    cpu_topology, disk_percent, primary_disk, signal_level, MetricsWarning, THRESHOLDS,
+};
 use crate::components::{ErrorPanel, PageHead, SkeletonRows};
 use crate::format::{format_bytes, format_percent, format_uptime, pluralize};
 use crate::icons::Icon;
-use crate::state::{AppState, Load};
+use crate::state::{AppState, LastSample};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_rate_is_distinct_from_a_measured_idle_link() {
+        assert_eq!(format_rate(None), "Unavailable");
+        assert_eq!(format_rate(Some(0)), "0 B/s");
+        assert_eq!(format_rate(Some(1024)), "1.0 KiB/s");
+    }
+
+    #[test]
+    fn both_resources_indicators_match_dashboard_thresholds() {
+        for (percent, tone) in [
+            (70, ""),
+            (74, ""),
+            (75, "--warm"),
+            (89, "--warm"),
+            (90, "--hot"),
+        ] {
+            let bar = meter_fill_class(percent);
+            let pill = pill_tone_class(percent);
+            assert_eq!(
+                bar.split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .contains("--"),
+                !tone.is_empty()
+            );
+            assert!(bar.ends_with(tone));
+            assert_eq!(
+                pill.split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .contains("--"),
+                !tone.is_empty()
+            );
+            assert!(pill.ends_with(tone));
+            assert_eq!(core_tone_class(percent).contains("--"), !tone.is_empty());
+            assert!(core_tone_class(percent).ends_with(tone));
+        }
+    }
+}
 
 #[component]
 pub fn ResourcesScreen(state: AppState) -> impl IntoView {
@@ -12,20 +59,22 @@ pub fn ResourcesScreen(state: AppState) -> impl IntoView {
         <div class="screen res-screen">
             <PageHead
                 title="Resources"
-                subtitle="Live CPU, memory, swap, storage and network usage. Updates every two seconds."
+                subtitle=format!("Sampling every two seconds. {THRESHOLDS}.")
             >
                 <button
                     type="button"
                     class="btn btn--ghost"
+                    disabled=move || state.metrics_busy.get()
                     on:click=move |_| state.reload_metrics()
                 >
                     <Icon name="refresh" size=18 />
                     "Refresh"
                 </button>
             </PageHead>
+            <MetricsWarning state />
             {move || match state.metrics.get() {
-                Load::Loading => view! { <SkeletonRows rows=6 /> }.into_any(),
-                Load::Failed(error) => view! {
+                LastSample { data: None, error: None } => view! { <SkeletonRows rows=6 /> }.into_any(),
+                LastSample { data: None, error: Some(error) } => view! {
                     <ErrorPanel
                         title="Could not read live resources".to_string()
                         message=error.message.clone()
@@ -34,7 +83,7 @@ pub fn ResourcesScreen(state: AppState) -> impl IntoView {
                     />
                 }
                 .into_any(),
-                Load::Ready(metrics) => ready_resources(metrics),
+                LastSample { data: Some(metrics), .. } => ready_resources(metrics),
             }}
         </div>
     }
@@ -48,28 +97,42 @@ fn clamp_percent(value: f32) -> u32 {
     }
 }
 
+fn format_rate(bytes: Option<u64>) -> String {
+    bytes
+        .map(|value| format!("{}/s", format_bytes(value)))
+        .unwrap_or_else(|| "Unavailable".into())
+}
+
 fn meter_fill_class(percent: u32) -> &'static str {
-    if percent >= 90 {
-        "res-bar-fill res-bar-fill--hot"
-    } else if percent >= 70 {
-        "res-bar-fill res-bar-fill--warm"
-    } else {
-        "res-bar-fill"
+    match signal_level(percent) {
+        2 => "res-bar-fill res-bar-fill--hot",
+        1 => "res-bar-fill res-bar-fill--warm",
+        _ => "res-bar-fill",
     }
 }
 
 fn pill_tone_class(percent: u32) -> &'static str {
-    if percent >= 90 {
-        "res-pill res-pill--hot"
-    } else if percent >= 70 {
-        "res-pill res-pill--warm"
-    } else {
-        "res-pill"
+    match signal_level(percent) {
+        2 => "res-pill res-pill--hot",
+        1 => "res-pill res-pill--warm",
+        _ => "res-pill",
+    }
+}
+
+fn core_tone_class(percent: u32) -> &'static str {
+    match signal_level(percent) {
+        2 => "res-core-pct res-core-pct--hot",
+        1 => "res-core-pct res-core-pct--warm",
+        _ => "res-core-pct",
     }
 }
 
 fn progress_bar(label: String, percent: u32, compact: bool) -> impl IntoView {
-    let track_class = if compact { "res-bar res-bar--sm" } else { "res-bar" };
+    let track_class = if compact {
+        "res-bar res-bar--sm"
+    } else {
+        "res-bar"
+    };
     view! {
         <div
             class=track_class
@@ -86,15 +149,10 @@ fn progress_bar(label: String, percent: u32, compact: bool) -> impl IntoView {
 
 fn core_card(core: CpuCoreInfo) -> impl IntoView {
     let percent = clamp_percent(core.usage);
-    let freq_text = (core.frequency > 0).then(|| format!("{:.2} GHz", core.frequency as f64 / 1000.0));
+    let freq_text =
+        (core.frequency > 0).then(|| format!("{:.2} GHz", core.frequency as f64 / 1000.0));
     let aria_label = format!("{} usage", core.name);
-    let pct_class = if percent >= 90 {
-        "res-core-pct res-core-pct--hot"
-    } else if percent >= 70 {
-        "res-core-pct res-core-pct--warm"
-    } else {
-        "res-core-pct"
-    };
+    let pct_class = core_tone_class(percent);
     view! {
         <div class="res-core">
             <div class="res-core-head">
@@ -110,12 +168,15 @@ fn core_card(core: CpuCoreInfo) -> impl IntoView {
 }
 
 fn disk_card(disk: DiskInfo) -> impl IntoView {
-    let used = disk.total_space.saturating_sub(disk.available_space);
-    let percent = format_percent(used, disk.total_space);
+    let percent = disk_percent(&disk);
     let title = format!(
         "{}{}",
         disk.name,
-        if disk.is_removable { " (removable)" } else { "" }
+        if disk.is_removable {
+            " (removable)"
+        } else {
+            ""
+        }
     );
     let aria_label = format!("{} usage", disk.mount_point);
     view! {
@@ -131,18 +192,24 @@ fn disk_card(disk: DiskInfo) -> impl IntoView {
                 <div class="res-disk-stats">
                     <span class="res-disk-pct">{format!("{percent}%")}</span>
                     <span class="res-disk-space">
-                        {format!("{} of {}", format_bytes(used), format_bytes(disk.total_space))}
+                        {format!("{} used of {}", format_bytes(disk.used_space), format_bytes(disk.total_space))}
                     </span>
                 </div>
             </div>
             {progress_bar(aria_label, percent, false)}
+            <span class="res-sum-sub">{format!("{} available · {} reserved",
+                format_bytes(disk.available_space), format_bytes(disk.reserved_space))}</span>
         </div>
     }
 }
 
 fn network_row(net: NetworkStats) -> impl IntoView {
-    let is_active = net.rx_packets > 0 || net.tx_packets > 0;
-    let row_class = if is_active { "res-net-row" } else { "res-net-row res-net-row--idle" };
+    let is_active = net.is_active;
+    let row_class = if is_active {
+        "res-net-row"
+    } else {
+        "res-net-row res-net-row--idle"
+    };
     view! {
         <li class=row_class>
             <div class="res-net-id">
@@ -170,67 +237,35 @@ fn ready_resources(metrics: SystemMetrics) -> AnyView {
     let core_count = metrics.cpu_cores.len();
     let disk_count = metrics.disks.len();
     let net_count = metrics.networks.len();
-    let active_net_count = metrics
-        .networks
-        .iter()
-        .filter(|net| net.rx_packets > 0 || net.tx_packets > 0)
-        .count();
+    let active_net_count = metrics.networks.iter().filter(|net| net.is_active).count();
 
-    let storage_disk = metrics
-        .disks
-        .iter()
-        .find(|disk| disk.mount_point == "/")
-        .or_else(|| metrics.disks.iter().max_by_key(|disk| disk.total_space));
-    let (storage_percent, storage_used, storage_total, storage_mount, storage_sub) =
-        match storage_disk {
-            Some(disk) => {
-                let used = disk.total_space.saturating_sub(disk.available_space);
-                (
-                    format_percent(used, disk.total_space),
-                    used,
-                    disk.total_space,
-                    disk.mount_point.clone(),
-                    format!(
-                        "{} across {}",
-                        disk.mount_point,
-                        pluralize(disk_count, "volume", "volumes")
-                    ),
-                )
-            }
-            None => (
-                0,
-                0,
-                0,
-                "/".to_string(),
-                "No mounted volumes reported".to_string(),
-            ),
-        };
+    let storage_disk = primary_disk(&metrics.disks);
     let net_summary_sub = if net_count == 0 {
         "No network interfaces".to_string()
     } else if active_net_count == 0 {
-        format!("0 active of {}", pluralize(net_count, "interface", "interfaces"))
+        format!(
+            "0 active of {}",
+            pluralize(net_count, "interface", "interfaces")
+        )
     } else if active_net_count == net_count {
         pluralize(net_count, "active interface", "active interfaces")
     } else {
         format!("{active_net_count} active of {net_count} interfaces")
     };
 
-    let cpu_panel_sub = format!(
-        "{}, {} cores, {} threads, up {}",
-        metrics.cpu_model, metrics.cpu_physical_cores, metrics.cpu_threads, uptime
-    );
+    let topology = cpu_topology(metrics.cpu_physical_cores, metrics.cpu_threads);
+    let cpu_panel_sub = format!("{} · {topology}", metrics.cpu_model);
 
-    let swap_free = metrics.total_swap.saturating_sub(metrics.used_swap);
     let summary_strip = view! {
         <section class="panel res-summary" aria-label="Resource summary">
             <div class="res-sum-cell">
                 <span class="res-sum-label">"Processor"</span>
                 <div class="res-sum-main">
                     <span class="res-sum-value">{format!("{cpu_percent}%")}</span>
-                    <span class="res-sum-side">{format!("{}c / {}t", metrics.cpu_physical_cores, metrics.cpu_threads)}</span>
+                    <span class="res-sum-side">{format!("Up {uptime}")}</span>
                 </div>
                 {progress_bar("Processor usage".to_string(), cpu_percent, true)}
-                <span class="res-sum-sub">{format!("Up {uptime}")}</span>
+                <span class="res-sum-sub">{topology}</span>
             </div>
             <div class="res-sum-cell">
                 <span class="res-sum-label">"Memory"</span>
@@ -242,24 +277,36 @@ fn ready_resources(metrics: SystemMetrics) -> AnyView {
                 <span class="res-sum-sub">{format!("{} available", format_bytes(metrics.available_memory))}</span>
             </div>
             <div class="res-sum-cell">
-                <span class="res-sum-label">"Storage"</span>
-                <div class="res-sum-main">
-                    <span class="res-sum-value">{format!("{storage_percent}%")}</span>
-                    <span class="res-sum-side">{format!("{} / {}", format_bytes(storage_used), format_bytes(storage_total))}</span>
-                </div>
-                {progress_bar(format!("{storage_mount} storage usage"), storage_percent, true)}
-                <span class="res-sum-sub">{storage_sub}</span>
+                {match storage_disk {
+                    Some(disk) => {
+                        let percent = disk_percent(disk);
+                        view! {
+                            <span class="res-sum-label">{format!("Storage on {}", disk.mount_point)}</span>
+                            <div class="res-sum-main">
+                                <span class="res-sum-value">{format!("{percent}%")}</span>
+                                <span class="res-sum-side">{format!("{} / {}", format_bytes(disk.used_space), format_bytes(disk.total_space))}</span>
+                            </div>
+                            {progress_bar(format!("{} storage usage", disk.mount_point), percent, true)}
+                            <span class="res-sum-sub">{format!("{} available · {} reserved",
+                                format_bytes(disk.available_space), format_bytes(disk.reserved_space))}</span>
+                        }.into_any()
+                    }
+                    None => view! {
+                        <span class="res-sum-label">"Storage"</span>
+                        <span class="res-sum-sub">"Unavailable"</span>
+                    }.into_any(),
+                }}
             </div>
             <div class="res-sum-cell">
                 <span class="res-sum-label">"Network"</span>
                 <div class="res-sum-rates">
                     <span class="res-sum-rate">
                         <span class="res-rate-dir">"↓"</span>
-                        <span>{format!("{}/s", format_bytes(metrics.current_download_speed))}</span>
+                        <span>{format_rate(metrics.current_download_speed)}</span>
                     </span>
                     <span class="res-sum-rate">
                         <span class="res-rate-dir">"↑"</span>
-                        <span>{format!("{}/s", format_bytes(metrics.current_upload_speed))}</span>
+                        <span>{format_rate(metrics.current_upload_speed)}</span>
                     </span>
                 </div>
                 <span class="res-sum-sub">{net_summary_sub.clone()}</span>
@@ -278,7 +325,7 @@ fn ready_resources(metrics: SystemMetrics) -> AnyView {
             </header>
             <div class="res-body">
                 {if core_count == 0 {
-                    view! { <p class="muted-note">"No per-core CPU metrics were reported."</p> }.into_any()
+                    view! { <p class="muted-note">"Usage per logical CPU is unavailable."</p> }.into_any()
                 } else {
                     view! {
                         <div class="res-core-grid">
@@ -342,7 +389,7 @@ fn ready_resources(metrics: SystemMetrics) -> AnyView {
                             </div>
                             <div class="res-mem-stat">
                                 <dt>"Free"</dt>
-                                <dd>{format_bytes(swap_free)}</dd>
+                                <dd>{format_bytes(metrics.free_swap)}</dd>
                             </div>
                             <div class="res-mem-stat">
                                 <dt>"Total"</dt>
@@ -360,20 +407,20 @@ fn ready_resources(metrics: SystemMetrics) -> AnyView {
             <header class="panel-head">
                 <div>
                     <h2>"Network"</h2>
-                    <p class="panel-sub">{format!("Transfer rates and boot totals ({net_summary_sub})")}</p>
+                    <p class="panel-sub">"Rates and totals count physical interfaces only. Counters can reset when a link reconnects."</p>
                 </div>
             </header>
             <div class="res-body res-body--network">
                 <div class="res-net-summary">
                     <div class="res-net-box">
                         <span class="res-net-box-label">"Download"</span>
-                        <span class="res-net-box-val">{format!("{}/s", format_bytes(metrics.current_download_speed))}</span>
-                        <span class="res-net-box-sub">{format!("{} received", format_bytes(metrics.total_received_bytes))}</span>
+                        <span class="res-net-box-val">{format_rate(metrics.current_download_speed)}</span>
+                        <span class="res-net-box-sub">{metrics.total_received_bytes.map(|n| format!("{} received", format_bytes(n))).unwrap_or_else(|| "Total unavailable".into())}</span>
                     </div>
                     <div class="res-net-box">
                         <span class="res-net-box-label">"Upload"</span>
-                        <span class="res-net-box-val">{format!("{}/s", format_bytes(metrics.current_upload_speed))}</span>
-                        <span class="res-net-box-sub">{format!("{} sent", format_bytes(metrics.total_transmitted_bytes))}</span>
+                        <span class="res-net-box-val">{format_rate(metrics.current_upload_speed)}</span>
+                        <span class="res-net-box-sub">{metrics.total_transmitted_bytes.map(|n| format!("{} sent", format_bytes(n))).unwrap_or_else(|| "Total unavailable".into())}</span>
                     </div>
                 </div>
                 {if net_count == 0 {

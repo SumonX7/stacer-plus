@@ -1,5 +1,7 @@
 mod activity;
 mod commands;
+mod downloads;
+mod mirrors;
 mod operations;
 mod packages;
 mod protection;
@@ -18,9 +20,8 @@ fn notify_ui(app: &AppHandle, channel: &str, payload: &str) {
     };
     let channel = serde_json::to_string(channel).unwrap_or_else(|_| "\"\"".to_string());
     let payload = serde_json::to_string(payload).unwrap_or_else(|_| "\"\"".to_string());
-    let script = format!(
-        "window.__stacerPlusBridge && window.__stacerPlusBridge({channel}, {payload});"
-    );
+    let script =
+        format!("window.__stacerPlusBridge && window.__stacerPlusBridge({channel}, {payload});");
     let _ = window.eval(script);
 }
 
@@ -84,9 +85,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
         .separator()
         .item(&refresh)
         .build()?;
-    let help_menu = SubmenuBuilder::new(app, "Help")
-        .item(&shortcuts)
-        .build()?;
+    let help_menu = SubmenuBuilder::new(app, "Help").item(&shortcuts).build()?;
 
     let menu = MenuBuilder::new(app)
         .item(&app_menu)
@@ -132,6 +131,18 @@ fn focus_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The authorized worker never starts the window, plugins or IPC server.
+    mirrors::dispatch_worker();
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(operations::removal::FLAG))
+    {
+        std::process::exit(operations::removal::run());
+    }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(operations::updates::FLAG))
+    {
+        std::process::exit(operations::updates::run_worker());
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main_window(app);
@@ -161,10 +172,17 @@ pub fn run() {
             commands::list_largest,
             commands::get_app_icon,
             commands::list_updates,
+            mirrors::list_mirrors,
+            mirrors::change_mirror,
             commands::remove_app,
+            commands::preview_removal,
+            commands::cancel_removal,
+            commands::cancel_review,
             commands::apply_updates,
-            commands::refresh_repositories,
             commands::apply_dist_upgrade,
+            commands::refresh_repositories,
+            commands::preview_updates,
+            commands::preview_flatpak_unused,
             commands::cleanup_flatpak_unused,
             commands::list_snapshots,
             commands::rollback_snapshot,

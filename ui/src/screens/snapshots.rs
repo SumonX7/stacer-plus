@@ -96,7 +96,11 @@ fn SnapshotCard(state: AppState, item: SnapshotItem) -> impl IntoView {
     } else {
         item.snapshot_type.clone()
     };
-    let date = if item.date.is_empty() { "Unknown date".to_string() } else { item.date.clone() };
+    let date = if item.date.is_empty() {
+        "Unknown date".to_string()
+    } else {
+        item.date.clone()
+    };
     let user = item.user.clone();
     let cleanup = item.cleanup.clone();
     let description = if item.description.trim().is_empty() {

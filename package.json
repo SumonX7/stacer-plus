@@ -1,7 +1,7 @@
 {
   "name": "stacer-plus",
   "private": true,
-  "version": "1.2.2",
+  "version": "1.2.5",
   "description": "Stacer Plus — Rust system optimizer, cleaner and app manager for openSUSE Tumbleweed GNOME, built with Tauri 2 and Leptos.",
   "type": "module",
   "scripts": {

@@ -1,6 +1,6 @@
 [package]
 name = "stacer-plus-ui"
-version = "1.2.2"
+version = "1.2.5"
 edition = "2021"
 description = "Stacer Plus's Rust/Leptos webview interface, compiled to WebAssembly"
 
@@ -22,6 +22,3 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 futures = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlDialogElement", "HtmlInputElement", "HtmlButtonElement", "KeyboardEvent", "Event", "EventTarget", "Storage", "Location", "Node", "DomTokenList", "MediaQueryList"] }
 
-[profile.release]
-opt-level = "s"
-lto = "thin"

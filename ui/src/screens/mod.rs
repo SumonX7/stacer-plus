@@ -1,6 +1,7 @@
 mod activity;
 mod cleaner;
 mod installed;
+mod mirrors;
 mod overview;
 mod processes;
 mod resources;

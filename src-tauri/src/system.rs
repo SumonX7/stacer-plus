@@ -1,9 +1,11 @@
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use stacer_plus_shared::{IpcError, Overview};
+use stacer_plus_shared::{Installation, IpcError, Overview};
 
 use crate::util::{find_program, run_program};
 
@@ -20,7 +22,8 @@ pub fn collect_overview() -> Result<Overview, IpcError> {
         .cloned()
         .unwrap_or_else(|| os_name.clone());
 
-    let kernel_version = read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "Unknown".into());
+    let kernel_version =
+        read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "Unknown".into());
     let hostname = read_trim("/proc/sys/kernel/hostname")
         .or_else(|| read_trim("/etc/hostname"))
         .unwrap_or_else(|| "localhost".into());
@@ -29,31 +32,18 @@ pub fn collect_overview() -> Result<Overview, IpcError> {
         .or_else(|_| std::env::var("XDG_SESSION_DESKTOP"))
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .map(|value| value.split(':').next().unwrap_or(value.as_str()).to_string());
+        .map(|value| {
+            value
+                .split(':')
+                .next()
+                .unwrap_or(value.as_str())
+                .to_string()
+        });
 
     let gnome_version = collect_gnome_version();
 
-    let uptime_seconds = std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|content| parse_uptime(&content))
-        .unwrap_or(0);
-
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let cpu_model = parse_cpu_model(&cpuinfo).unwrap_or_else(|| "Processor".to_string());
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|count| count.get() as u32)
-        .unwrap_or(1);
-
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let mem = parse_meminfo(&meminfo);
-    let memory_total_bytes = *mem.get("MemTotal").unwrap_or(&0);
-    let memory_available_bytes = *mem
-        .get("MemAvailable")
-        .or_else(|| mem.get("MemFree"))
-        .unwrap_or(&0);
-    let swap_total_bytes = *mem.get("SwapTotal").unwrap_or(&0);
-
-    let (disk_total_bytes, disk_used_bytes, disk_free_bytes) = root_disk_usage();
 
     Ok(Overview {
         os_name,
@@ -63,15 +53,8 @@ pub fn collect_overview() -> Result<Overview, IpcError> {
         desktop,
         gnome_version,
         hostname,
-        uptime_seconds,
+        installation: detect_installation(),
         cpu_model,
-        cpu_cores,
-        memory_total_bytes,
-        memory_available_bytes: memory_available_bytes.min(memory_total_bytes),
-        swap_total_bytes,
-        disk_total_bytes,
-        disk_used_bytes,
-        disk_free_bytes,
     })
 }
 
@@ -176,7 +159,8 @@ pub fn parse_uptime(content: &str) -> Option<u64> {
         .next()?
         .parse::<f64>()
         .ok()
-        .map(|seconds| seconds.max(0.0) as u64)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| seconds as u64)
 }
 
 pub fn parse_cpu_model(content: &str) -> Option<String> {
@@ -200,24 +184,93 @@ pub fn parse_cpu_model(content: &str) -> Option<String> {
     fallback
 }
 
-fn root_disk_usage() -> (u64, u64, u64) {
-    let Ok(path) = CString::new("/") else {
-        return (0, 0, 0);
-    };
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::statvfs(path.as_ptr(), &mut stats) } == 0;
-    if !ok {
-        return (0, 0, 0);
-    }
-    let block_size = if stats.f_frsize > 0 {
-        stats.f_frsize as u64
-    } else {
-        stats.f_bsize as u64
-    };
-    let total = (stats.f_blocks as u64).saturating_mul(block_size);
-    let free = (stats.f_bavail as u64).saturating_mul(block_size);
-    let used = (stats.f_blocks.saturating_sub(stats.f_bfree) as u64).saturating_mul(block_size);
-    (total, used, free)
+fn unix_seconds(time: SystemTime) -> Option<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .try_into()
+        .ok()
+}
+
+fn yast_install_time(dir: &Path) -> Option<i64> {
+    // YaST writes separate dumps for installation starts, upgrades and errors.
+    // Only the first has a timestamp specific to the original installation.
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("dump_")
+                || !name.ends_with(".yml")
+                || !entry.file_type().ok()?.is_file()
+            {
+                return None;
+            }
+            let file = std::fs::File::open(entry.path()).ok()?;
+            let mut header = Vec::new();
+            file.take(512).read_to_end(&mut header).ok()?;
+            let description = header
+                .split(|&b| b == b'\n')
+                .find(|line| !line.is_empty() && *line != b"---")?;
+            if description != b"description: Starting installation" {
+                return None;
+            }
+            unix_seconds(entry.metadata().ok()?.modified().ok()?)
+        })
+        .filter(|&time| time > 0)
+        .min()
+}
+
+fn earliest_rpm(output: &str) -> Option<i64> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (name, seconds) = line.split_once('\t')?;
+            if name.is_empty() || name == "gpg-pubkey" {
+                return None;
+            }
+            seconds.parse::<i64>().ok().filter(|&time| time > 0)
+        })
+        .min()
+}
+
+fn installation(
+    record: Option<i64>,
+    estimates: impl IntoIterator<Item = Option<i64>>,
+    now: i64,
+) -> Option<Installation> {
+    let valid = |time: &i64| (1..=now).contains(time);
+    let record = record.filter(valid);
+    let seconds = record.or_else(|| estimates.into_iter().flatten().filter(valid).min())?;
+    Some(Installation {
+        timestamp_ms: seconds.checked_mul(1000)?,
+        estimated: record.is_none(),
+    })
+}
+
+fn detect_installation() -> Option<Installation> {
+    let now = unix_seconds(SystemTime::now())?;
+    let record = yast_install_time(Path::new("/var/log/YaST2/installation_info"));
+    let created = |path| unix_seconds(std::fs::metadata(path).ok()?.created().ok()?);
+    let dates = [
+        created("/"),
+        created("/etc/fstab"),
+        created("/etc/machine-id"),
+    ];
+    // Avoid a second package scan at startup when the system already has birth times.
+    installation(record, dates, now).or_else(|| {
+        let rpm = find_program("rpm")?;
+        let output = run_program(&rpm, &["-qa", "--qf", "%{NAME}\t%{INSTALLTIME}\n"]).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        installation(
+            None,
+            [earliest_rpm(&String::from_utf8_lossy(&output.stdout))],
+            now,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -264,7 +317,37 @@ VERSION="20261217 (Tumbleweed)"
     #[test]
     fn parses_uptime_and_cpu() {
         assert_eq!(parse_uptime("12345.67 98765.43\n"), Some(12345));
+        assert_eq!(parse_uptime("NaN"), None);
+        assert_eq!(parse_uptime("-1"), None);
         let cpu = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 7 7840U\n";
         assert_eq!(parse_cpu_model(cpu).as_deref(), Some("AMD Ryzen 7 7840U"));
+    }
+
+    #[test]
+    fn installer_start_takes_priority_over_filesystem_estimates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dump_123_000.yml");
+        std::fs::write(&path, "---\ndescription: Starting update\n").unwrap();
+        assert_eq!(yast_install_time(dir.path()), None);
+        std::fs::write(
+            &path,
+            "---\ndescription: Starting installation\npackager:\n",
+        )
+        .unwrap();
+        let now = crate::util::now_ms() / 1000 + 1;
+        let record = yast_install_time(dir.path()).unwrap();
+        let installed = installation(Some(record), [Some(now - 86400)], now).unwrap();
+        assert_eq!(installed.timestamp_ms, record * 1000);
+        assert!(!installed.estimated);
+    }
+
+    #[test]
+    fn install_estimate_excludes_keys_and_invalid_or_future_times() {
+        let rpm = earliest_rpm("gpg-pubkey\t100\nfoo\t203\nbar\t201\nbad\t0\n");
+        assert_eq!(rpm, Some(201));
+        let result = installation(Some(300), [Some(200), rpm, Some(220)], 250).unwrap();
+        assert_eq!(result.timestamp_ms, 200_000);
+        assert!(result.estimated);
+        assert_eq!(installation(None, [None, Some(0), Some(300)], 250), None);
     }
 }

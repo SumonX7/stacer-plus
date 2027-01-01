@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Stacer Plus",
-  "version": "1.2.2",
+  "version": "1.2.5",
   "identifier": "com.spark.stacerplus",
   "build": {
     "beforeDevCommand": "trunk serve --port 3000",
@@ -45,16 +45,14 @@
       "deb": {
         "files": {
           "/usr/bin/stacer-plus-clean-ram": "scripts/stacer-plus-clean-ram",
-          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "scripts/com.spark.stacerplus.policy",
-          "/usr/share/polkit-1/rules.d/90-stacer-plus.rules": "scripts/90-stacer-plus.rules"
+          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "scripts/com.spark.stacerplus.policy"
         },
         "postInstallScript": "scripts/rpm-postinstall.sh"
       },
       "rpm": {
         "files": {
           "/usr/bin/stacer-plus-clean-ram": "scripts/stacer-plus-clean-ram",
-          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "scripts/com.spark.stacerplus.policy",
-          "/usr/share/polkit-1/rules.d/90-stacer-plus.rules": "scripts/90-stacer-plus.rules"
+          "/usr/share/polkit-1/actions/com.spark.stacerplus.policy": "scripts/com.spark.stacerplus.policy"
         },
         "postInstallScript": "scripts/rpm-postinstall.sh"
       }
